@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use libghostty_vt::{
-    Terminal, TerminalOptions,
+    Terminal,
     render::{CellIterator, RenderState, RowIterator},
 };
 use ratatui::{
@@ -36,7 +36,7 @@ fn encode_mouse_event(
     col: u16,
     row: u16,
     pixel_coords: Option<(u16, u16)>,
-    terminal: &Terminal<'_, '_>,
+    terminal: &Terminal<'_>,
     cell_width_px: u32,
     cell_height_px: u32,
     cols: u16,
@@ -66,7 +66,7 @@ fn encode_mouse_event(
         padding_right: 0,
         padding_left: 0,
     };
-    encoder.set_size(size);
+    encoder.set_size(size)?;
 
     let any_pressed = match action {
         MouseAction::Press => true,
@@ -962,19 +962,13 @@ pub fn record(
         .context("spawning PTY for record session")?;
 
     // 3. Initialize libghostty VT
-    let mut terminal = Terminal::new(TerminalOptions {
-        cols,
-        rows,
-        max_scrollback: 1000,
-    })?;
+    let mut terminal = Terminal::new(cols, rows)?;
+    terminal.set_scrollback_max_lines(1000)?;
     terminal.resize(cols, rows, cfg.cell_width_px, cfg.cell_height_px)?;
-    terminal.on_pty_write(|_t, data| pty.write(data))?;
-
-    terminal.on_title_changed(|term| {
-        if let Ok(title) = term.title() {
-            info!("Program changed window title to: {:?}", title);
-        }
-    })?;
+    terminal
+        .register_effects(crate::runner::TerminalEffectHandler::new(pty.try_clone()?))?
+        .with_on_pty_write()?
+        .with_on_title_changed()?;
 
     let mut osc_22_parser = crate::runner::Osc22Parser::new();
     let mut state_tracker = crate::runner::TerminalStateTracker::new();

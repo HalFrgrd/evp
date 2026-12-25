@@ -271,7 +271,7 @@ impl Pty {
     }
 
     /// Drain all currently available output into the terminal's VT parser.
-    pub fn drain_into<F>(&self, term: &mut Terminal<'_, '_>, mut on_data: F) -> Result<(), PtyError>
+    pub fn drain_into<F>(&self, term: &mut Terminal<'_>, mut on_data: F) -> Result<(), PtyError>
     where
         F: FnMut(&[u8]),
     {

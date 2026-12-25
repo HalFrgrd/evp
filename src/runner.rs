@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Sender, TrySendError};
 use libghostty_vt::{
-    Terminal, TerminalOptions,
+    Terminal,
+    color::Rgb,
+    effect,
     key::KittyKeyFlags,
+    point::{Coordinate, Point},
     render::{CellIterator, RenderState, RowIterator},
-    style::RgbColor,
-    terminal::{Point, PointCoordinate},
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use regex::Regex;
@@ -43,6 +44,33 @@ use crate::{
     render_gif::measure_cell_px,
     script::{Event, KeyAction, NamedKey, Script, Settings, WaitScope},
 };
+
+/// Shared libghostty-vt effect handler that forwards PTY write-backs and logs
+/// window title changes.
+pub(crate) struct TerminalEffectHandler {
+    pty: Pty,
+}
+
+impl TerminalEffectHandler {
+    pub(crate) fn new(pty: Pty) -> Self {
+        Self { pty }
+    }
+}
+
+impl effect::OnPtyWrite for TerminalEffectHandler {
+    fn on_pty_write(&mut self, _terminal: &Terminal<'_>, data: &[u8]) {
+        self.pty.write(data);
+    }
+}
+
+impl effect::OnTitleChanged for TerminalEffectHandler {
+    fn on_title_changed(&mut self, terminal: &Terminal<'_>) {
+        if let Ok(title) = terminal.title() {
+            let title_str = String::from_utf8_lossy(title);
+            info!("Program changed window title to: {:?}", title_str);
+        }
+    }
+}
 
 /// Output of [`crate::run_and_return_recording`].
 pub struct RunOutput {
@@ -276,11 +304,8 @@ pub fn run_with_raw_frame_consumers(
     )
     .context("spawning pty")?;
 
-    let mut terminal = Terminal::new(TerminalOptions {
-        cols: opts.cols,
-        rows: opts.rows,
-        max_scrollback: 1000,
-    })?;
+    let mut terminal = Terminal::new(opts.cols, opts.rows)?;
+    terminal.set_scrollback_max_lines(1000)?;
     terminal.resize(
         opts.cols,
         opts.rows,
@@ -290,13 +315,10 @@ pub fn run_with_raw_frame_consumers(
     // Programs query terminal capabilities at startup. Without this hook,
     // those queries are dropped and applications such as vim/tmux can hang
     // waiting for a response.
-    terminal.on_pty_write(|_t, data| pty.write(data))?;
-
-    terminal.on_title_changed(|term| {
-        if let Ok(title) = term.title() {
-            info!("Program changed window title to: {:?}", title);
-        }
-    })?;
+    terminal
+        .register_effects(TerminalEffectHandler::new(pty.try_clone()?))?
+        .with_on_pty_write()?
+        .with_on_title_changed()?;
 
     let mut osc_22_parser = Osc22Parser::new();
     let mut state_tracker = TerminalStateTracker::new();
@@ -621,7 +643,7 @@ fn is_program_on_path(prog: &str, dirs: &[std::path::PathBuf]) -> bool {
     false
 }
 
-pub fn apply_theme(terminal: &mut Terminal<'_, '_>, theme: &crate::Theme) -> Result<()> {
+pub fn apply_theme(terminal: &mut Terminal<'_>, theme: &crate::Theme) -> Result<()> {
     // OSC 4 controls indexed palette entries, OSC 10/11/12 control
     // foreground/background/cursor color. Using ST terminator keeps the
     // sequences unambiguous for the VT parser.
@@ -1210,7 +1232,7 @@ fn execute_event(
     event: &Event,
     pty: &Pty,
     translator: &mut KeyTranslator,
-    terminal: &Terminal<'_, '_>,
+    terminal: &Terminal<'_>,
     opts: &ViewportConfig,
     hidden: &mut bool,
     wait_state: &mut Option<WaitState>,
@@ -1296,7 +1318,7 @@ fn execute_event(
                 padding_right: 0,
                 padding_left: 0,
             };
-            encoder.set_size(size);
+            encoder.set_size(size)?;
 
             let any_pressed = match action {
                 crate::script::MouseAction::Press => true,
@@ -1346,7 +1368,7 @@ fn key_requires_kitty_extended(spec: &crate::script::KeySpec, action: KeyAction)
 fn warn_if_kitty_extended_required(
     spec: &crate::script::KeySpec,
     action: KeyAction,
-    terminal: &Terminal<'_, '_>,
+    terminal: &Terminal<'_>,
 ) -> Result<()> {
     if !key_requires_kitty_extended(spec, action) {
         return Ok(());
@@ -1509,12 +1531,12 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
     }
 }
 
-fn matches_wait(term: &Terminal<'_, '_>, w: &WaitState) -> Result<bool> {
+fn matches_wait(term: &Terminal<'_>, w: &WaitState) -> Result<bool> {
     let text = read_screen_text(term, w.scope)?;
     Ok(w.re.is_match(&text))
 }
 
-fn read_screen_text(term: &Terminal<'_, '_>, scope: WaitScope) -> Result<String> {
+fn read_screen_text(term: &Terminal<'_>, scope: WaitScope) -> Result<String> {
     // Use grid_ref for direct cell access. A temporary RenderState snapshot
     // would update the terminal's render-dirty tracking and cause the main
     // render_state (used in `capture`) to miss subsequent cell changes,
@@ -1529,7 +1551,7 @@ fn read_screen_text(term: &Terminal<'_, '_>, scope: WaitScope) -> Result<String>
     for row in 0..rows {
         line.clear();
         for col in 0..cols {
-            let gref = term.grid_ref(Point::Viewport(PointCoordinate { x: col, y: row }))?;
+            let gref = term.grid_ref(Point::Viewport(Coordinate { x: col, y: row }))?;
             match gref.graphemes(&mut buf) {
                 Ok(0) => line.push(' '),
                 Ok(n) => {
@@ -1561,7 +1583,7 @@ pub fn capture<'a>(
     render_state: &mut RenderState<'a>,
     row_it: &mut RowIterator<'a>,
     cell_it: &mut CellIterator<'a>,
-    terminal: &mut Terminal<'a, '_>,
+    terminal: &mut Terminal<'a>,
     at: Duration,
     cols: u16,
     rows: u16,
@@ -1690,7 +1712,10 @@ pub fn capture<'a>(
         None
     };
 
-    let title = terminal.title().ok().map(|s| s.to_string());
+    let title = terminal
+        .title()
+        .ok()
+        .map(|s| String::from_utf8_lossy(s).into_owned());
 
     Ok((
         RawFrame {
@@ -1721,7 +1746,7 @@ fn cursor_visible_at(at: Duration) -> bool {
     (at.as_millis() / CURSOR_BLINK_HALF_PERIOD_MS) % 2 == 0
 }
 
-fn rgb_to_arr(c: RgbColor) -> [u8; 3] {
+fn rgb_to_arr(c: Rgb) -> [u8; 3] {
     [c.r, c.g, c.b]
 }
 
@@ -1915,8 +1940,8 @@ impl TerminalStateTracker {
         }
     }
 
-    pub fn update_and_log(&mut self, terminal: &libghostty_vt::Terminal<'_, '_>) {
-        use libghostty_vt::terminal::Mode;
+    pub fn update_and_log(&mut self, terminal: &libghostty_vt::Terminal<'_>) {
+        use libghostty_vt::mode::Mode;
 
         // 1. Mouse capture
         let x10 = terminal.mode(Mode::X10_MOUSE).unwrap_or(false);
@@ -1991,7 +2016,7 @@ impl TerminalStateTracker {
 
         // 3. Window title
         if let Ok(title) = terminal.title() {
-            let title_str = title.to_string();
+            let title_str = String::from_utf8_lossy(title).into_owned();
             if self.prev_title.as_ref() != Some(&title_str) {
                 if self.prev_title.is_some() {
                     info!("Program changed window title to: {:?}", title_str);
@@ -2053,7 +2078,7 @@ mod tests {
         time::Duration,
     };
 
-    use libghostty_vt::{Terminal, TerminalOptions};
+    use libghostty_vt::Terminal;
     use tracing_subscriber::fmt::MakeWriter;
 
     use crate::script::{Event, KeySpec, ModSet, NamedKey, Settings};
@@ -2151,12 +2176,8 @@ mod tests {
 
     #[test]
     fn emits_warning_for_kitty_dependent_keys_when_kitty_disabled() {
-        let terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .expect("terminal");
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        terminal.set_scrollback_max_lines(100).expect("scrollback");
 
         let spec = KeySpec {
             key: NamedKey::Right,

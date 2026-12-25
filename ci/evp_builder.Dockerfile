@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 ARG DEBIAN_VERSION=bookworm
-ARG RUST_VERSION=1.95.0
+ARG RUST_VERSION=1.100.1
 
 # --- Stage 1: Base build environment & compilation ---
 FROM rust:${RUST_VERSION}-slim-${DEBIAN_VERSION} AS builder

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
 ARG DEBIAN_VERSION=bookworm
-ARG ZIG_VERSION=0.15.2
-ARG GHOSTTY_COMMIT=6590196661f769dd8f2b3e85d6c98262c4ec5b3b
+ARG ZIG_VERSION=0.17.1
+ARG GHOSTTY_COMMIT=58deb5fb92503433c9da25047f9e7932b0ef1a2c
 
 FROM --platform=$BUILDPLATFORM debian:${DEBIAN_VERSION} AS build-libghostty
 ARG ZIG_VERSION
@@ -63,11 +63,11 @@ RUN --mount=type=cache,target=/zig-cache \
             --cache-dir /zig-cache; \
         test -f /ghostty-install/lib/libghostty-vt.a; \
         test -f /ghostty-install/include/ghostty/vt.h; \
-        test -f /ghostty-install/share/pkgconfig/libghostty-vt-static.pc; \
+        test -f /ghostty-install/lib/pkgconfig/libghostty-vt-static.pc; \
         rm -rf /out && mkdir -p /out/lib /out/include /out/share/pkgconfig; \
         cp -a /ghostty-install/include/ghostty /out/include/; \
         cp /ghostty-install/lib/libghostty-vt.a /out/lib/; \
-        cp /ghostty-install/share/pkgconfig/libghostty-vt-static.pc /out/share/pkgconfig/; \
+        cp /ghostty-install/lib/pkgconfig/libghostty-vt-static.pc /out/share/pkgconfig/; \
         sed -i 's|^prefix=.*|prefix=${pcfiledir}/../..|' /out/share/pkgconfig/libghostty-vt-static.pc
 
 FROM scratch AS export

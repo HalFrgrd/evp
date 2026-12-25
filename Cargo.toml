@@ -21,12 +21,10 @@ name = "evp"
 path = "src/bin/evp.rs"
 
 [dependencies]
-# Terminal emulator. We pin to a known-good libghostty-rs revision and
-# statically link libghostty-vt.
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "81b776c64fa96d8be0b243e0ebc383887c51eb38" }
-# Force-enable libghostty-vt-sys pkg-config support so builds can use the
-# prebuilt artifact in assets/libghostty instead of fetching Ghostty.
-libghostty-vt-sys = { git = "https://github.com/uzaaft/libghostty-rs", rev = "81b776c64fa96d8be0b243e0ebc383887c51eb38", features = ["pkg-config"] }
+# Terminal emulator. We pin to a known-good libghostty-rs revision (vt-1.1.0);
+# without the `vendored` feature, libghostty-vt-sys links statically via
+# pkg-config using the prebuilt artifact in assets/libghostty.
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87" }
 
 # CLI / errors / logging.
 anyhow = "1"
@@ -45,34 +43,32 @@ serde_json = "1"
 crossbeam-channel = "0.5"
 
 # Pseudo-terminal & polling.
-nix = { version = "0.31", features = ["term", "fs", "signal", "process", "user", "ioctl", "poll"] }
+nix = { version = "0.32", features = ["term", "fs", "signal", "process", "user", "ioctl", "poll"] }
 
 # Pattern matching for `Wait /regex/`.
 regex = "1"
 shell-words = "1"
 termina = "0.3.3"
 ratatui = { version = "0.30.2", features = ["termina"] }
-ansi-to-tui = "8.0.1"
+ansi-to-tui = "9"
 
 # Image / GIF rendering with streaming support.
 gif = "0.14.2"
 rgb = "0.8"
 ab_glyph = "0.2"
-fontdb = "0.23"
 woff2-patched = "0.4"
 lodepng = "3.12.2"
-base64 = "0.22.1"
+base64 = "0.23"
 ttf-parser = "0.25.1"
-rustybuzz = "0.20.1"
 flate2 = "1.1.9"
-font-subset = { version = "0.1.0", features = ["woff2"] }
+font-subset = { version = "0.2", features = ["woff2"] }
 unicode-width = "0.2"
 easing-function = { version = "0.1.1", features = ["serde"] }
 
 
 
 [build-dependencies]
-vergen-gitcl = { version = "10.0.0-beta.8", features = ["build", "cargo", "rustc"] }
+vergen-gitcl = { version = "10", features = ["build", "cargo", "rustc"] }
 cc = "1.0"
 
 

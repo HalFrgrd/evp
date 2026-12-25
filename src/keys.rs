@@ -38,7 +38,7 @@ impl<'a> KeyTranslator<'a> {
         &mut self,
         spec: &KeySpec,
         action: KeyAction,
-        terminal: &Terminal<'_, '_>,
+        terminal: &Terminal<'_>,
     ) -> Result<&[u8]> {
         self.encoder.set_options_from_terminal(terminal);
 
@@ -82,7 +82,7 @@ impl<'a> KeyTranslator<'a> {
     /// We don't run individual characters through libghostty's key encoder
     /// because the application will gladly consume the raw bytes the user
     /// would have typed; this also keeps `Type` cheap.
-    pub fn encode_text(&mut self, text: &str, _terminal: &Terminal<'_, '_>) -> Result<Vec<u8>> {
+    pub fn encode_text(&mut self, text: &str, _terminal: &Terminal<'_>) -> Result<Vec<u8>> {
         Ok(text.as_bytes().to_vec())
     }
 }

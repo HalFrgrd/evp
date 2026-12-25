@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 
 use crate::util::{cmd::run_command, paths::project_root};
 
-const GHOSTTY_REV: &str = "6590196661f769dd8f2b3e85d6c98262c4ec5b3b";
+const GHOSTTY_REV: &str = "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
 
 #[derive(Args, Debug)]
 pub struct GhosttyArgs {
@@ -156,7 +156,7 @@ fn run_build(args: BuildArgs) -> Result<()> {
         copy_dir_all(&src_include, &dest.join("include/ghostty"))?;
     }
 
-    let src_pc = ghostty_install.join("share/pkgconfig/libghostty-vt-static.pc");
+    let src_pc = ghostty_install.join("lib/pkgconfig/libghostty-vt-static.pc");
     if src_pc.exists() {
         let pc_content = fs::read_to_string(&src_pc)?;
         // Make prefix relative: ${pcfiledir}/../..

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM ghcr.io/charmbracelet/vhs:v0.11.0
+FROM ghcr.io/charmbracelet/vhs:v0.12.0
 
 # Install dependencies (python3, procps for CPU affinity check if needed)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,7 +32,7 @@ RUN set -euo pipefail; \
     { \
       echo "=== vhs stress_test benchmark ==="; \
       echo "renderer            = vhs"; \
-      echo "image               = ghcr.io/charmbracelet/vhs:v0.11.0"; \
+      echo "image               = ghcr.io/charmbracelet/vhs:v0.12.0"; \
       echo "output_gif          = /out/vhs.gif"; \
       echo "output_gif_bytes    = $(stat -c %s /out/vhs.gif)"; \
       echo "wall_ms             = ${wall_ms}"; \

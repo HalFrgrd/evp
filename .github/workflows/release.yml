@@ -103,7 +103,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.95"
+          toolchain: "1.100"
           targets: ${{ matrix.target }}
 
       - name: Install cross
@@ -131,7 +131,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-freebsd'
         uses: goto-bus-stop/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.1
 
       - name: Prebuild libghostty pkg-config artifacts (FreeBSD)
         if: matrix.target == 'x86_64-unknown-freebsd'
@@ -139,7 +139,7 @@ jobs:
           set -euo pipefail
           git clone --filter=blob:none --no-checkout https://github.com/ghostty-org/ghostty.git ghostty-src
           cd ghostty-src
-          git checkout 6590196661f769dd8f2b3e85d6c98262c4ec5b3b
+          git checkout 58deb5fb92503433c9da25047f9e7932b0ef1a2c
           zig build \
               -Demit-lib-vt \
               -Doptimize=ReleaseFast \
@@ -152,14 +152,14 @@ jobs:
           mkdir -p assets/libghostty/lib assets/libghostty/include/ghostty assets/libghostty/share/pkgconfig
           cp ghostty-install/lib/libghostty-vt.a assets/libghostty/lib/
           cp -r ghostty-install/include/ghostty assets/libghostty/include/
-          cp ghostty-install/share/pkgconfig/libghostty-vt-static.pc assets/libghostty/share/pkgconfig/
+          cp ghostty-install/lib/pkgconfig/libghostty-vt-static.pc assets/libghostty/share/pkgconfig/
           sed -i 's|^prefix=.*|prefix=${pcfiledir}/../..|' assets/libghostty/share/pkgconfig/libghostty-vt-static.pc
 
       - name: Set up Zig (macOS)
         if: runner.os == 'macOS'
         uses: goto-bus-stop/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.1
 
       - name: Prebuild libghostty pkg-config artifacts (macOS)
         if: runner.os == 'macOS'
@@ -167,7 +167,7 @@ jobs:
           set -euo pipefail
           git clone --filter=blob:none --no-checkout https://github.com/ghostty-org/ghostty.git ghostty-src
           cd ghostty-src
-          git checkout 6590196661f769dd8f2b3e85d6c98262c4ec5b3b
+          git checkout 58deb5fb92503433c9da25047f9e7932b0ef1a2c
           zig build \
               -Demit-lib-vt \
               -Doptimize=ReleaseFast \
@@ -180,7 +180,7 @@ jobs:
           mkdir -p assets/libghostty/lib assets/libghostty/include/ghostty assets/libghostty/share/pkgconfig
           cp ghostty-install/lib/libghostty-vt.a assets/libghostty/lib/
           cp -r ghostty-install/include/ghostty assets/libghostty/include/
-          cp ghostty-install/share/pkgconfig/libghostty-vt-static.pc assets/libghostty/share/pkgconfig/
+          cp ghostty-install/lib/pkgconfig/libghostty-vt-static.pc assets/libghostty/share/pkgconfig/
           sed -i '' 's|^prefix=.*|prefix=${pcfiledir}/../..|' assets/libghostty/share/pkgconfig/libghostty-vt-static.pc
 
       - name: Build static evp binary
@@ -245,7 +245,7 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
