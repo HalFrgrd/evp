@@ -777,6 +777,13 @@ fn rasterize_raw_frame_idx(
             let (fg, _) = resolve_cell_colors(col, row, cell);
 
             if !cell.text.is_empty() {
+                let cell_span = if cell_is_wide(cell) { 2 } else { 1 };
+                let clip_x_min = x as i32;
+                let clip_x_max =
+                    (x + cell_span * cell_w).min(cfg.content_x + cols as u32 * cell_w) as i32;
+                let clip_y_min = y as i32;
+                let clip_y_max = (y + cell_h).min(cfg.content_y + rows as u32 * cell_h) as i32;
+
                 let mut pen_x = x as f32;
                 let pen_y_baseline = y as i32 + baseline as i32;
                 for ch in cell.text.chars() {
@@ -887,7 +894,11 @@ fn rasterize_raw_frame_idx(
                                 }
                                 let px = draw_pen_x as i32 + bm.offset_x + gx as i32;
                                 let py = char_baseline + bm.offset_y + gy as i32;
-                                if px < 0 || py < 0 {
+                                if px < clip_x_min
+                                    || py < clip_y_min
+                                    || px >= clip_x_max
+                                    || py >= clip_y_max
+                                {
                                     continue;
                                 }
                                 let (px, py) = (px as u32, py as u32);
