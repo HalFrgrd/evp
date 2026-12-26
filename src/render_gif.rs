@@ -1066,6 +1066,47 @@ fn rounded_rect_sdf(px: u32, py: u32, x: f32, y: f32, w: f32, h: f32, r: f32) ->
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
+/// Abramowitz & Stegun 7.1.26 approximation to `erf(x)` (max error < 1.5e-7).
+fn erf_approx(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0
+        - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_8) * t - 0.284_496_72) * t
+            + 0.254_829_6)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
+/// Analytical 2D Gaussian drop-shadow alpha matching SVG's
+/// `<feDropShadow dx="0" dy="10" stdDeviation="12" flood-opacity="0.45"/>`.
+fn window_shadow_alpha(px: u32, py: u32, cfg: ViewportConfig) -> f32 {
+    let margin = cfg.frame_style.margin_px as f32;
+    let dy = (margin * 0.22).clamp(4.0, 10.0);
+    let sigma = (margin * 0.26).clamp(4.0, 12.0);
+    let inv_denom = 1.0 / (std::f32::consts::SQRT_2 * sigma);
+
+    let r = cfg
+        .frame_style
+        .border_radius_px
+        .min(cfg.frame_w / 2)
+        .min(cfg.frame_h / 2) as f32;
+    let corner_inset = (r * 0.15).min(2.5);
+
+    let x0 = cfg.frame_x as f32 + corner_inset;
+    let x1 = (cfg.frame_x + cfg.frame_w) as f32 - corner_inset;
+    let y0 = cfg.frame_y as f32 + dy + corner_inset;
+    let y1 = (cfg.frame_y + cfg.frame_h) as f32 + dy - corner_inset;
+
+    let x = px as f32 + 0.5;
+    let y = py as f32 + 0.5;
+
+    let gx = 0.5 * (erf_approx((x1 - x) * inv_denom) - erf_approx((x0 - x) * inv_denom));
+    let gy = 0.5 * (erf_approx((y1 - y) * inv_denom) - erf_approx((y0 - y) * inv_denom));
+    (0.45 * gx * gy).clamp(0.0, 0.45)
+}
+
 fn margin_pixel_idx(
     px: u32,
     py: u32,
@@ -1076,37 +1117,10 @@ fn margin_pixel_idx(
     if !cfg.frame_style.window_shadow || cfg.frame_style.margin_px == 0 {
         return margin_idx;
     }
-    let margin = cfg.frame_style.margin_px as f32;
-    let dy = (margin * 0.25).clamp(4.0, 12.0);
-    let blur = (margin * 0.72).clamp(10.0, 32.0);
-    let r = cfg
-        .frame_style
-        .border_radius_px
-        .min(cfg.frame_w / 2)
-        .min(cfg.frame_h / 2) as f32;
-    let d = rounded_rect_sdf(
-        px,
-        py,
-        cfg.frame_x as f32,
-        cfg.frame_y as f32 + dy,
-        cfg.frame_w as f32,
-        cfg.frame_h as f32,
-        r,
-    );
-    if d >= blur {
+    let alpha = window_shadow_alpha(px, py, cfg);
+    if alpha < 0.008 {
         return margin_idx;
     }
-    let t = (1.0 - d.max(0.0) / blur).clamp(0.0, 1.0);
-    // 4x4 Bayer ordered dithering dissolves the 5 shadow palette steps into a
-    // smooth Gaussian-like gradient with zero frame-to-frame flicker.
-    const BAYER4: [[f32; 4]; 4] = [
-        [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
-        [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
-        [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
-        [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
-    ];
-    let dither = (BAYER4[(py & 3) as usize][(px & 3) as usize] - 0.5) * 0.085;
-    let alpha = (0.46 * t * t + dither).clamp(0.0, 0.46);
     let rgb = blend_rgb([0, 0, 0], cfg.frame_style.margin_fill, alpha);
     find_closest_color(rgb, palette)
 }
@@ -1118,14 +1132,15 @@ fn draw_window_shadow_idx(
     palette: &[[u8; 3]; 256],
 ) {
     let margin = cfg.frame_style.margin_px as f32;
-    let dy = (margin * 0.25).clamp(4.0, 12.0);
-    let blur = (margin * 0.72).clamp(10.0, 32.0);
-    let x0 = ((cfg.frame_x as f32 - blur).floor().max(0.0)) as u32;
+    let dy = (margin * 0.22).clamp(4.0, 10.0);
+    let sigma = (margin * 0.26).clamp(4.0, 12.0);
+    let reach = sigma * 3.5;
+    let x0 = ((cfg.frame_x as f32 - reach).floor().max(0.0)) as u32;
     let x1 =
-        ((cfg.frame_x as f32 + cfg.frame_w as f32 + blur).ceil()).min(cfg.canvas_w as f32) as u32;
-    let y0 = ((cfg.frame_y as f32 + dy - blur).floor().max(0.0)) as u32;
-    let y1 = ((cfg.frame_y as f32 + cfg.frame_h as f32 + dy + blur).ceil()).min(cfg.canvas_h as f32)
-        as u32;
+        ((cfg.frame_x as f32 + cfg.frame_w as f32 + reach).ceil()).min(cfg.canvas_w as f32) as u32;
+    let y0 = ((cfg.frame_y as f32 + dy - reach).floor().max(0.0)) as u32;
+    let y1 = ((cfg.frame_y as f32 + cfg.frame_h as f32 + dy + reach).ceil())
+        .min(cfg.canvas_h as f32) as u32;
 
     for py in y0..y1 {
         for px in x0..x1 {
@@ -1824,11 +1839,15 @@ fn generate_256_palette(
     }
 
     if window_shadow {
-        reserved_start -= 6;
-        for (i, &alpha) in [0.08_f32, 0.16, 0.25, 0.35, 0.46].iter().enumerate() {
+        // Reserve 12 smooth shadow opacity steps across 0.02..0.38 plus 1 rim
+        // highlight slot so the Gaussian drop shadow renders without banding or stipple.
+        const SHADOW_STEPS: usize = 12;
+        reserved_start -= SHADOW_STEPS + 1;
+        for i in 0..SHADOW_STEPS {
+            let alpha = 0.02 + (i as f32 / (SHADOW_STEPS - 1) as f32) * 0.36;
             palette[reserved_start + i] = blend_rgb([0, 0, 0], margin_fill, alpha);
         }
-        palette[reserved_start + 5] = blend_rgb([255, 255, 255], bg, 0.15);
+        palette[reserved_start + SHADOW_STEPS] = blend_rgb([255, 255, 255], bg, 0.15);
     }
 
     let gray_steps = reserved_start.saturating_sub(idx);
