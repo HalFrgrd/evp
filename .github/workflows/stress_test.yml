@@ -63,7 +63,7 @@ jobs:
           path: |
             stress_test-out/evp.gif
             stress_test-out/vhs.gif
-            stress_test-out/evp.report.txt
+            stress_test-out/evp.stats
             stress_test-out/vhs.report.txt
             stress_test-out/evp.gif.analysis.json
             stress_test-out/vhs.gif.analysis.json

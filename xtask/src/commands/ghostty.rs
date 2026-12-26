@@ -9,6 +9,16 @@ use crate::util::{cmd::run_command, paths::project_root};
 
 const GHOSTTY_REV: &str = "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
 
+fn default_host_zig_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-macos",
+        ("macos", "x86_64") => "x86_64-macos",
+        ("freebsd", "x86_64") => "x86_64-freebsd",
+        ("linux", "aarch64") => "aarch64-linux-musl",
+        _ => "x86_64-linux-musl",
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct GhosttyArgs {
     #[command(subcommand)]
@@ -19,7 +29,7 @@ pub struct GhosttyArgs {
 pub enum GhosttySubcommand {
     /// Extract prebuilt libghostty pkg-config artifacts via Docker Buildx Bake
     Extract(ExtractArgs),
-    /// Native cross-compilation of libghostty-vt.a via Zig
+    /// Native compilation/cross-compilation of libghostty-vt.a via Zig
     Build(BuildArgs),
 }
 
@@ -36,9 +46,9 @@ pub struct ExtractArgs {
 
 #[derive(Args, Debug)]
 pub struct BuildArgs {
-    /// Zig target triple (e.g. x86_64-linux-musl, x86_64-freebsd, x86_64-macos, aarch64-macos)
-    #[arg(long, default_value = "x86_64-linux-musl")]
-    pub target: String,
+    /// Zig target triple (defaults to host platform, e.g. aarch64-macos or x86_64-linux-musl)
+    #[arg(long)]
+    pub target: Option<String>,
 
     /// Destination directory for built libghostty artifacts
     #[arg(long, default_value = "assets/libghostty")]
@@ -91,6 +101,9 @@ fn run_extract(args: ExtractArgs) -> Result<()> {
 
 fn run_build(args: BuildArgs) -> Result<()> {
     let root = project_root();
+    let target = args
+        .target
+        .unwrap_or_else(|| default_host_zig_target().to_string());
     let temp_dir = std::env::temp_dir();
     let ghostty_src = temp_dir.join(format!("ghostty-src-{}", std::process::id()));
     let ghostty_install = temp_dir.join(format!("ghostty-install-{}", std::process::id()));
@@ -105,6 +118,10 @@ fn run_build(args: BuildArgs) -> Result<()> {
     if ghostty_src.exists() {
         let _ = fs::remove_dir_all(&ghostty_src);
     }
+    if ghostty_install.exists() {
+        let _ = fs::remove_dir_all(&ghostty_install);
+    }
+
     let mut clone_cmd = Command::new("git");
     clone_cmd
         .arg("clone")
@@ -121,11 +138,9 @@ fn run_build(args: BuildArgs) -> Result<()> {
         .arg(&args.rev);
     run_command(&mut checkout_cmd, "checking out ghostty commit")?;
 
-    println!(
-        "==> Building libghostty-vt for target {} via Zig...",
-        args.target
-    );
-    let mut zig_cmd = Command::new("zig");
+    println!("==> Building libghostty-vt for target {target} via Zig...");
+    let zig_bin = std::env::var_os("ZIG").unwrap_or_else(|| "zig".into());
+    let mut zig_cmd = Command::new(zig_bin);
     zig_cmd
         .current_dir(&ghostty_src)
         .arg("build")
@@ -133,7 +148,7 @@ fn run_build(args: BuildArgs) -> Result<()> {
         .arg("-Doptimize=ReleaseFast")
         .arg("-Demit-xcframework=false")
         .arg("-Dapp-runtime=none")
-        .arg(format!("-Dtarget={}", args.target))
+        .arg(format!("-Dtarget={target}"))
         .arg("-Dcpu=baseline")
         .arg("--prefix")
         .arg(&ghostty_install);
@@ -141,6 +156,9 @@ fn run_build(args: BuildArgs) -> Result<()> {
     run_command(&mut zig_cmd, "compiling libghostty with zig")?;
 
     println!("==> Staging artifacts into {}...", dest.display());
+    if dest.exists() {
+        fs::remove_dir_all(&dest)?;
+    }
     fs::create_dir_all(dest.join("lib"))?;
     fs::create_dir_all(dest.join("include"))?;
     fs::create_dir_all(dest.join("share/pkgconfig"))?;
@@ -157,34 +175,34 @@ fn run_build(args: BuildArgs) -> Result<()> {
     }
 
     let src_pc = ghostty_install.join("lib/pkgconfig/libghostty-vt-static.pc");
-    if src_pc.exists() {
-        let pc_content = fs::read_to_string(&src_pc)?;
-        // Make prefix relative: ${pcfiledir}/../..
-        let fixed_pc = pc_content
-            .lines()
-            .map(|line| {
-                if line.starts_with("prefix=") {
-                    "prefix=${pcfiledir}/../..".to_string()
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(
-            dest.join("share/pkgconfig/libghostty-vt-static.pc"),
-            fixed_pc,
-        )?;
+    if !src_pc.exists() {
+        bail!(
+            "expected pkg-config file not found at {}",
+            src_pc.display()
+        );
     }
+    let pc_content = fs::read_to_string(&src_pc)?;
+    let fixed_pc = pc_content
+        .lines()
+        .map(|line| {
+            if line.starts_with("prefix=") {
+                "prefix=${pcfiledir}/../..".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(
+        dest.join("share/pkgconfig/libghostty-vt-static.pc"),
+        fixed_pc,
+    )?;
 
-    // Cleanup temp dirs
     let _ = fs::remove_dir_all(&ghostty_src);
     let _ = fs::remove_dir_all(&ghostty_install);
 
-    println!(
-        "\n✅ Successfully built and staged libghostty for {}!",
-        args.target
-    );
+    println!("\n✅ Successfully built and staged libghostty for {target}!");
     Ok(())
 }
 

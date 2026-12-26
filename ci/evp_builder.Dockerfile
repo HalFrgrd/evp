@@ -12,8 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Add x86_64 musl target
-RUN rustup target add x86_64-unknown-linux-musl
+# Add x86_64 musl target plus fmt/clippy for tester stage
+RUN rustup target add x86_64-unknown-linux-musl && \
+    rustup component add rustfmt clippy
 
 ARG VERGEN_GIT_SHA=unknown
 ARG VERGEN_GIT_BRANCH=unknown
@@ -44,23 +45,28 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --workspace --release --target x86_64-unknown-linux-musl && \
     mkdir -p /out && \
     cp target/x86_64-unknown-linux-musl/release/evp /out/evp && \
-    cp target/x86_64-unknown-linux-musl/release/evp_helper_tool /out/evp_helper_tool
+    cp target/x86_64-unknown-linux-musl/release/evp_helper_tool /out/evp_helper_tool && \
+    cp target/x86_64-unknown-linux-musl/release/xtask /out/xtask
 
 # --- Stage 2: Export final compiled binaries ---
 FROM scratch AS export
 COPY --from=builder /out/evp /
 COPY --from=builder /out/evp_helper_tool /
+COPY --from=builder /out/xtask /
 
 
 # --- Stage 3: Test runner ---
 FROM builder AS tester
 # Copy the integration tests
 COPY tests/ /app/tests/
+ENV PATH="/out:${PATH}"
 
-# Run tests (reusing the target cache mount)
+# Check formatting, clippy, and run tests (reusing the target cache mount)
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     set -eux; \
+    cargo fmt --check && \
+    cargo clippy --workspace --all-targets --target x86_64-unknown-linux-musl -- -D warnings && \
     cargo test --workspace --release --target x86_64-unknown-linux-musl --lib --bins -- --test-threads=1 && \
     cargo test --workspace --release --target x86_64-unknown-linux-musl --tests -- --test-threads=1
 

@@ -26,8 +26,7 @@ pub struct Script {
     pub settings: Settings,
     /// Environment variables for the spawned shell.
     pub env: Vec<(String, String)>,
-    /// Programs that must exist on `$PATH`. We don't enforce them yet but
-    /// keep them around for later.
+    /// Programs that must exist on `$PATH`, enforced before recording starts.
     pub require: Vec<String>,
     /// Ordered list of timeline events.
     pub events: Vec<Event>,
@@ -61,7 +60,6 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub wait_timeout: Duration,
     pub wait_pattern: String,
-    pub loop_offset_pct: f32,
     pub mimic_vhs: bool,
 }
 
@@ -69,33 +67,22 @@ impl Settings {
     pub fn resolved_canvas_width(&self) -> Option<u32> {
         match self.width {
             Some(w) => Some(w),
-            None => {
-                if self.cols.is_some() {
-                    None
-                } else {
-                    Some(1200)
-                }
-            }
+            None if self.cols.is_some() => None,
+            None => Some(1200),
         }
     }
 
     pub fn resolved_canvas_height(&self) -> Option<u32> {
         match self.height {
             Some(h) => Some(h),
-            None => {
-                if self.rows.is_some() {
-                    None
-                } else {
-                    Some(600)
-                }
-            }
+            None if self.rows.is_some() => None,
+            None => Some(600),
         }
     }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        // Defaults mirror vhs's defaults from `vhs.go` / `style.go`.
         Self {
             shell: None,
             font_family: None,
@@ -122,7 +109,6 @@ impl Default for Settings {
             cursor_blink: true,
             wait_timeout: Duration::from_secs(15),
             wait_pattern: ">$".to_string(),
-            loop_offset_pct: 0.0,
             mimic_vhs: false,
         }
     }
@@ -151,8 +137,7 @@ pub enum Event {
         timeout: Duration,
         pattern: String,
     },
-    /// Capture a still snapshot to `path`. (Captured by the runner via the
-    /// recording pipeline, then exported separately.)
+    /// Capture a still snapshot to `path`.
     Screenshot(String),
     /// Store text in the tape-local clipboard.
     Copy(String),
@@ -232,7 +217,7 @@ pub struct KeySpec {
     pub mods: ModSet,
 }
 
-/// All named keys vhs understands.
+/// All named keys evp understands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(non_camel_case_types)]
 pub enum NamedKey {
@@ -251,13 +236,22 @@ pub enum NamedKey {
     PageDown,
     Home,
     End,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
     Shift,
     Control,
     Alt,
     Super,
-    /// `ScrollUp` / `ScrollDown` – we model them as keys for simplicity even
-    /// though vhs implements them as multi-frame scrolls. The runner can
-    /// remap these to mouse wheel events later.
     ScrollUp,
     ScrollDown,
     /// A single literal character (e.g. the `c` in `Ctrl+C`).
@@ -316,4 +310,95 @@ pub enum MouseButton {
     Middle,
     WheelUp,
     WheelDown,
+}
+
+/// Canonical `(StandardEasing, canonical_name, alternate_normalized_name)` table
+/// shared between the `.tape` parser and `.tape` writer.
+const EASING_TABLE: &[(StandardEasing, &str, &str)] = &[
+    (StandardEasing::Linear, "Linear", "linear"),
+    (StandardEasing::InSine, "EaseInSine", "easeinsine"),
+    (StandardEasing::OutSine, "EaseOutSine", "easeoutsine"),
+    (StandardEasing::InOutSine, "EaseInOutSine", "easeinoutsine"),
+    (StandardEasing::InQuadradic, "EaseInQuad", "easeinquadradic"),
+    (StandardEasing::OutQuadradic, "EaseOutQuad", "easeoutquadradic"),
+    (
+        StandardEasing::InOutQuadradic,
+        "EaseInOutQuad",
+        "easeinoutquadradic",
+    ),
+    (StandardEasing::InCubic, "EaseInCubic", "easeincubic"),
+    (StandardEasing::OutCubic, "EaseOutCubic", "easeoutcubic"),
+    (StandardEasing::InOutCubic, "EaseInOutCubic", "easeinoutcubic"),
+    (StandardEasing::InQuartic, "EaseInQuart", "easeinquartic"),
+    (StandardEasing::OutQuartic, "EaseOutQuart", "easeoutquartic"),
+    (
+        StandardEasing::InOutQuartic,
+        "EaseInOutQuart",
+        "easeinoutquartic",
+    ),
+    (StandardEasing::InQuintic, "EaseInQuint", "easeinquintic"),
+    (StandardEasing::OutQuintic, "EaseOutQuint", "easeoutquintic"),
+    (
+        StandardEasing::InOutQuintic,
+        "EaseInOutQuint",
+        "easeinoutquintic",
+    ),
+    (
+        StandardEasing::InExponential,
+        "EaseInExpo",
+        "easeinexponential",
+    ),
+    (
+        StandardEasing::OutExponential,
+        "EaseOutExpo",
+        "easeoutexponential",
+    ),
+    (
+        StandardEasing::InOutExponential,
+        "EaseInOutExpo",
+        "easeinoutexponential",
+    ),
+    (StandardEasing::InCircular, "EaseInCirc", "easeincircular"),
+    (StandardEasing::OutCircular, "EaseOutCirc", "easeoutcircular"),
+    (
+        StandardEasing::InOutCircular,
+        "EaseInOutCirc",
+        "easeinoutcircular",
+    ),
+    (StandardEasing::InBack, "EaseInBack", "easeinback"),
+    (StandardEasing::OutBack, "EaseOutBack", "easeoutback"),
+    (StandardEasing::InOutBack, "EaseInOutBack", "easeinoutback"),
+    (StandardEasing::InElastic, "EaseInElastic", "easeinelastic"),
+    (StandardEasing::OutElastic, "EaseOutElastic", "easeoutelastic"),
+    (
+        StandardEasing::InOutElastic,
+        "EaseInOutElastic",
+        "easeinoutelastic",
+    ),
+    (StandardEasing::InBounce, "EaseInBounce", "easeinbounce"),
+    (StandardEasing::OutBounce, "EaseOutBounce", "easeoutbounce"),
+    (StandardEasing::InOutBounce, "EaseInOutBounce", "easeinoutbounce"),
+];
+
+pub fn easing_to_name(easing: StandardEasing) -> &'static str {
+    for &(e, canonical, _) in EASING_TABLE {
+        if e == easing {
+            return canonical;
+        }
+    }
+    "Linear"
+}
+
+pub fn parse_easing_name(name: &str) -> Option<StandardEasing> {
+    let norm: String = name
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    for &(e, canonical, alt) in EASING_TABLE {
+        if canonical.eq_ignore_ascii_case(&norm) || alt == norm {
+            return Some(e);
+        }
+    }
+    None
 }

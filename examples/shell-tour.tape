@@ -6,6 +6,7 @@
 Output shell-tour.gif
 
 Set Shell bash --norc
+Env PS1 "> "
 Set Width 1000
 Set Height 400
 Set FontSize 18

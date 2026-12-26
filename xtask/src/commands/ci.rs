@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 
 use crate::util::{
-    cmd::{cargo_build_release_bins, run_command},
+    cmd::{cargo_build_release_bins, prepend_bin_dir_to_path, run_command},
     paths::{evp_bin_path, project_root},
 };
 
@@ -27,13 +27,14 @@ pub struct CiArgs {
     #[arg(long)]
     pub skip_smoke: bool,
 
-    /// Target architecture to test (e.g. x86_64-unknown-linux-musl)
+    /// Target architecture to test (defaults to host target)
     #[arg(long)]
     pub target: Option<String>,
 }
 
 pub fn run(args: CiArgs) -> Result<()> {
     let root = project_root();
+    let target = args.target.as_deref();
     println!("==> Running CI validation suite in {}", root.display());
 
     // 1. Cargo fmt check
@@ -50,28 +51,39 @@ pub fn run(args: CiArgs) -> Result<()> {
             .arg("clippy")
             .arg("--workspace")
             .arg("--all-targets");
-        if let Some(ref t) = args.target {
+        if let Some(t) = target {
             cmd.arg("--target").arg(t);
         }
+        cmd.arg("--").arg("-D").arg("warnings");
         run_command(&mut cmd, "cargo clippy --workspace --all-targets")?;
     }
+
+    // Build release binaries once up front so integration tests and smoke test
+    // both have `evp` and `evp_helper_tool` available.
+    if !args.skip_tests || !args.skip_smoke {
+        println!("==> Building release binaries...");
+        cargo_build_release_bins(&root, target)?;
+    }
+
+    let evp_bin = evp_bin_path(target);
 
     // 3. Cargo test suite
     if !args.skip_tests {
         let mut cmd = Command::new("cargo");
-        cmd.current_dir(&root).arg("test").arg("--workspace");
-        if let Some(ref t) = args.target {
+        cmd.current_dir(&root)
+            .arg("test")
+            .arg("--workspace")
+            .arg("--release");
+        if let Some(t) = target {
             cmd.arg("--target").arg(t);
         }
-        run_command(&mut cmd, "cargo test --workspace")?;
+        cmd.arg("--").arg("--test-threads=1");
+        prepend_bin_dir_to_path(&mut cmd, &evp_bin);
+        run_command(&mut cmd, "cargo test --workspace --release")?;
     }
 
     // 4. Subcommand smoke test
     if !args.skip_smoke {
-        println!("==> Building release binaries for smoke test...");
-        cargo_build_release_bins(&root)?;
-
-        let evp_bin = evp_bin_path();
         if !evp_bin.exists() {
             bail!("evp binary not found at {}", evp_bin.display());
         }
@@ -101,6 +113,7 @@ pub fn run(args: CiArgs) -> Result<()> {
             .arg(&smoke_tape)
             .arg("--output")
             .arg(&smoke_gif);
+        prepend_bin_dir_to_path(&mut render_cmd, &evp_bin);
         run_command(&mut render_cmd, "rendering smoke test GIF")?;
 
         if !smoke_gif.exists() || fs::metadata(&smoke_gif)?.len() == 0 {

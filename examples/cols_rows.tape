@@ -5,7 +5,7 @@
 Output cols_rows.gif
 Output cols_rows.svg
 
-Set Shell ./target/x86_64-unknown-linux-musl/release/evp_helper_tool grid
+Set Shell evp_helper_tool grid
 Set Cols 30
 Set Rows 10
 Set FontSize 20

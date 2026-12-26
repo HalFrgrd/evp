@@ -2,6 +2,7 @@
 name = "evp_helper_tool"
 version = "0.14.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 crossterm = "0.29.0"

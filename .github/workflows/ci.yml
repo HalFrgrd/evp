@@ -47,9 +47,16 @@ jobs:
 
       - name: Test subcommands on runner
         run: |
-          chmod +x docker/build/evp
+          chmod +x docker/build/evp docker/build/xtask
           docker/build/evp print-ref-script > test-ci.tape
           docker/build/evp test-ci.tape --output test-ci.gif
+
+      - name: Upload xtask binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: xtask-binary
+          path: docker/build/xtask
+          if-no-files-found: error
 
   render-examples-matrix:
     name: Render Example (${{ matrix.example }})
@@ -120,10 +127,16 @@ jobs:
           path: ${{ runner.temp }}/docker/examples
           merge-multiple: true
 
+      - name: Download xtask binary
+        uses: actions/download-artifact@v7
+        with:
+          name: xtask-binary
+          path: ${{ runner.temp }}/xtask-bin
+
       - name: Generate performance stats summary
-        run: ./scripts/generate_stats_summary.py
-        env:
-          STATS_DIR: ${{ runner.temp }}/docker/examples
+        run: |
+          chmod +x "${{ runner.temp }}/xtask-bin/xtask"
+          "${{ runner.temp }}/xtask-bin/xtask" examples summary --dir "${{ runner.temp }}/docker/examples"
 
       - name: Upload examples performance stats
         uses: actions/upload-artifact@v7

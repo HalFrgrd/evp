@@ -4,6 +4,7 @@
 Output evp_demo.gif
 
 Set Shell bash --norc
+Env PS1 "> "
 Set Width 1500
 Set Height 600
 Set FontSize 18

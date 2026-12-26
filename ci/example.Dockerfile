@@ -17,10 +17,6 @@ WORKDIR /workspace
 # Copy the examples directory
 COPY examples/ /workspace/examples/
 
-# Set up the expected helper tool path for mouse.tape
-RUN mkdir -p /workspace/target/x86_64-unknown-linux-musl/release && \
-    ln -s /usr/local/bin/evp_helper_tool /workspace/target/x86_64-unknown-linux-musl/release/evp_helper_tool
-
 # Set environment variables
 ARG BUILDKIT_SANDBOX_HOSTNAME
 ENV HOSTNAME=${BUILDKIT_SANDBOX_HOSTNAME}

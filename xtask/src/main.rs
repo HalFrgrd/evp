@@ -14,7 +14,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run the stress test suite and generate performance comparison report
+    /// Analyze frame delays and coalescing metrics of a rendered GIF
+    AnalyzeGif(commands::analyze_gif::AnalyzeGifArgs),
+
+    /// Run the stress test suite or generate comparison reports
     #[command(alias = "stress-test")]
     Stress(commands::stress::StressArgs),
 
@@ -38,6 +41,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::AnalyzeGif(args) => commands::analyze_gif::run(args),
         Commands::Stress(args) => commands::stress::run(args),
         Commands::Compare(args) => commands::compare::run(args),
         Commands::Ci(args) => commands::ci::run(args),

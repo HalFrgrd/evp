@@ -68,25 +68,7 @@ target "stress-test" {
 }
 
 group "examples" {
-  targets = [
-    "example-char_spacing",
-    "example-cols_rows",
-    "example-colors",
-    "example-embedded-font-demo",
-    "example-evp_demo",
-    "example-evp_record_demo",
-    "example-hello",
-    "example-keys",
-    "example-margin",
-    "example-mouse",
-    "example-mouse_small",
-    "example-my_program_demo",
-    "example-padding",
-    "example-progress",
-    "example-shell-tour",
-    "example-test",
-    "example-window_title"
-  ]
+  targets = ["example"]
 }
 
 target "example-base" {
@@ -102,105 +84,31 @@ target "example-base" {
 
 variable "EXTRACT_EXAMPLES_DEST" { default = "ci/examples" }
 
-target "example-test" {
+target "example" {
+  name = "example-${item}"
+  matrix = {
+    item = [
+      "char_spacing",
+      "cols_rows",
+      "colors",
+      "embedded-font-demo",
+      "evp_demo",
+      "evp_record_demo",
+      "hello",
+      "keys",
+      "margin",
+      "mouse",
+      "mouse_small",
+      "my_program_demo",
+      "padding",
+      "progress",
+      "shell-tour",
+      "test",
+      "window_title",
+    ]
+  }
   inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "test" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-char_spacing" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "char_spacing" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-colors" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "colors" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-embedded-font-demo" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "embedded-font-demo" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-evp_demo" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "evp_demo" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-evp_record_demo" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "evp_record_demo" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-hello" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "hello" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-keys" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "keys" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-mouse" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "mouse" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-my_program_demo" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "my_program_demo" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-progress" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "progress" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-shell-tour" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "shell-tour" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-padding" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "padding" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-margin" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "margin" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-mouse_small" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "mouse_small" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-cols_rows" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "cols_rows" }
-  output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
-}
-
-target "example-window_title" {
-  inherits = ["example-base"]
-  args     = { EXAMPLE_NAME = "window_title" }
+  args     = { EXAMPLE_NAME = item }
   output   = ["type=local,dest=${EXTRACT_EXAMPLES_DEST}"]
 }
 

@@ -44,10 +44,7 @@ impl EmbeddedFont {
 static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     EmbeddedFont {
         name: "JetBrainsMonoNerdFontMono-Regular.woff2",
-        bytes: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/JetBrainsMonoNerdFontMono-Regular.woff2"
-        )),
+        bytes: include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.woff2"),
         family_name: "JetBrainsMono Nerd Font Mono",
         weight: "normal",
         style: "normal",
@@ -55,10 +52,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "JetBrainsMonoNerdFontMono-Bold.woff2",
-        bytes: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/JetBrainsMonoNerdFontMono-Bold.woff2"
-        )),
+        bytes: include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold.woff2"),
         family_name: "JetBrainsMono Nerd Font Mono",
         weight: "bold",
         style: "normal",
@@ -66,10 +60,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "JetBrainsMonoNerdFontMono-Italic.woff2",
-        bytes: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/JetBrainsMonoNerdFontMono-Italic.woff2"
-        )),
+        bytes: include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Italic.woff2"),
         family_name: "JetBrainsMono Nerd Font Mono",
         weight: "normal",
         style: "italic",
@@ -77,10 +68,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "JetBrainsMonoNerdFontMono-BoldItalic.woff2",
-        bytes: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/JetBrainsMonoNerdFontMono-BoldItalic.woff2"
-        )),
+        bytes: include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic.woff2"),
         family_name: "JetBrainsMono Nerd Font Mono",
         weight: "bold",
         style: "italic",
@@ -88,7 +76,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "NotoSansMono-Regular.woff2",
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansMono-Regular.woff2")),
+        bytes: include_bytes!("../assets/fonts/NotoSansMono-Regular.woff2"),
         family_name: "Noto Sans Mono",
         weight: "normal",
         style: "normal",
@@ -96,7 +84,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "NotoEmoji-Regular.woff2",
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/NotoEmoji-Regular.woff2")),
+        bytes: include_bytes!("../assets/fonts/NotoEmoji-Regular.woff2"),
         family_name: "Noto Emoji",
         weight: "normal",
         style: "normal",
@@ -104,7 +92,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "NotoSansSymbols2-Regular.woff2",
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansSymbols2-Regular.woff2")),
+        bytes: include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.woff2"),
         family_name: "Noto Sans Symbols 2",
         weight: "normal",
         style: "normal",
@@ -112,7 +100,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "NotoSansMonoCJKjp-Subset.woff2",
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansMonoCJKjp-Subset.woff2")),
+        bytes: include_bytes!("../assets/fonts/NotoSansMonoCJKjp-Subset.woff2"),
         family_name: "Noto Sans Mono CJK JP",
         weight: "normal",
         style: "normal",
@@ -120,7 +108,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "unifont_upper-17.0.04.woff2",
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/unifont_upper-17.0.04.woff2")),
+        bytes: include_bytes!("../assets/fonts/unifont_upper-17.0.04.woff2"),
         family_name: "unifont_upper",
         weight: "normal",
         style: "normal",
@@ -128,7 +116,7 @@ static EMBEDDED_FONTS: [EmbeddedFont; 10] = [
     },
     EmbeddedFont {
         name: "unifont_csur-17.0.04.woff2",
-        bytes: include_bytes!(concat!(env!("OUT_DIR"), "/unifont_csur-17.0.04.woff2")),
+        bytes: include_bytes!("../assets/fonts/unifont_csur-17.0.04.woff2"),
         family_name: "unifont_csur",
         weight: "normal",
         style: "normal",

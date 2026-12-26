@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 
 use crate::util::{
-    cmd::{cargo_build_release_bins, run_command},
+    cmd::{cargo_build_release_bins, prepend_bin_dir_to_path, run_command},
     paths::{evp_bin_path, project_root},
 };
 
@@ -50,13 +50,17 @@ pub struct RenderArgs {
     /// Skip building release binaries before rendering
     #[arg(long)]
     pub no_build: bool,
+
+    /// Optional Cargo target triple
+    #[arg(long)]
+    pub target: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct SummaryArgs {
-    /// Directory containing .stats JSON files
-    #[arg(long, short, default_value = "ci/examples")]
-    pub dir: PathBuf,
+    /// Directory containing .stats JSON files (falls back to $STATS_DIR or ci/examples)
+    #[arg(long, short)]
+    pub dir: Option<PathBuf>,
 }
 
 pub fn run(args: ExamplesArgs) -> Result<()> {
@@ -68,6 +72,7 @@ pub fn run(args: ExamplesArgs) -> Result<()> {
 
 fn run_render(args: RenderArgs) -> Result<()> {
     let root = project_root();
+    let target = args.target.as_deref();
     let out_dir = if args.out_dir.is_absolute() {
         args.out_dir
     } else {
@@ -77,10 +82,10 @@ fn run_render(args: RenderArgs) -> Result<()> {
 
     if !args.no_build {
         println!("==> Building release binaries for evp and evp_helper_tool...");
-        cargo_build_release_bins(&root)?;
+        cargo_build_release_bins(&root, target)?;
     }
 
-    let evp_bin = evp_bin_path();
+    let evp_bin = evp_bin_path(target);
     if !evp_bin.exists() {
         bail!("evp binary not found at {}", evp_bin.display());
     }
@@ -115,12 +120,18 @@ fn run_render(args: RenderArgs) -> Result<()> {
         out_dir.display()
     );
 
+    let work_dir = std::env::temp_dir().join(format!("evp-examples-work-{}", std::process::id()));
+    fs::create_dir_all(&work_dir)?;
+
     for tape in tape_files {
         let stem = tape.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
         println!("\n--> Rendering example: {stem}");
 
         let mut cmd = Command::new(&evp_bin);
-        cmd.current_dir(&root).arg(&tape);
+        // Run from a clean scratch directory so meta-demos (evp_demo, evp_record_demo)
+        // don't drop demo.tape/demo.gif in the repository root.
+        cmd.current_dir(&work_dir).arg(&tape);
+        prepend_bin_dir_to_path(&mut cmd, &evp_bin);
 
         if args.gif {
             cmd.arg("--output").arg(out_dir.join(format!("{stem}.gif")));
@@ -136,6 +147,8 @@ fn run_render(args: RenderArgs) -> Result<()> {
         run_command(&mut cmd, &format!("rendering {stem}"))?;
     }
 
+    let _ = fs::remove_dir_all(&work_dir);
+
     println!(
         "\n✅ All requested examples rendered successfully in {}",
         out_dir.display()
@@ -144,11 +157,16 @@ fn run_render(args: RenderArgs) -> Result<()> {
 }
 
 fn run_summary(args: SummaryArgs) -> Result<()> {
-    let root = project_root();
-    let dir = if args.dir.is_absolute() {
-        args.dir
+    let raw_dir = args
+        .dir
+        .or_else(|| std::env::var_os("STATS_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("ci/examples"));
+    let dir = if raw_dir.is_absolute() {
+        raw_dir
     } else {
-        root.join(args.dir)
+        std::env::current_dir()
+            .unwrap_or_else(|_| project_root())
+            .join(raw_dir)
     };
 
     if !dir.exists() {
@@ -177,36 +195,36 @@ fn run_summary(args: SummaryArgs) -> Result<()> {
 
     for f in &stats_files {
         let name = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
-        if let Ok(content) = fs::read_to_string(f) {
-            if let Ok(data) = serde_json::from_str::<Value>(&content) {
-                let tel = data.get("telemetry");
-                let wall = data.get("wall_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                let font = tel
-                    .and_then(|t| t.get("font_init"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let pty = tel
-                    .and_then(|t| t.get("pty_spawn"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let exec_t = tel
-                    .and_then(|t| t.get("runner_execution"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let captured = data
-                    .get("captured_frames")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let dropped = data
-                    .get("raw_frame_consumer_dropped_frames")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+        if let Ok(content) = fs::read_to_string(f)
+            && let Ok(data) = serde_json::from_str::<Value>(&content)
+        {
+            let tel = data.get("telemetry");
+            let wall = data.get("wall_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let font = tel
+                .and_then(|t| t.get("font_init"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let pty = tel
+                .and_then(|t| t.get("pty_spawn"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let exec_t = tel
+                .and_then(|t| t.get("runner_execution"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let captured = data
+                .get("captured_frames")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let dropped = data
+                .get("raw_frame_consumer_dropped_frames")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
 
-                rows.push(format!(
-                    "| **{name}** | {wall}ms | {font}ms | {pty}ms | {exec_t}ms | {captured} | {dropped} |"
-                ));
-                continue;
-            }
+            rows.push(format!(
+                "| **{name}** | {wall}ms | {font}ms | {pty}ms | {exec_t}ms | {captured} | {dropped} |"
+            ));
+            continue;
         }
         rows.push(format!("| **{name}** | Error reading stats | | | | | |"));
     }

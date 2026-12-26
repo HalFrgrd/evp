@@ -64,20 +64,53 @@ pub fn temp_json_path(prefix: &str) -> std::path::PathBuf {
     ))
 }
 
-/// Locate the compiled evp_helper_tool binary in the target directories.
+/// Locate the compiled evp_helper_tool binary across host, cross, and custom target dirs.
 pub fn get_helper_bin_path() -> String {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        manifest_dir.join("target/x86_64-unknown-linux-musl/debug/evp_helper_tool"),
-        manifest_dir.join("target/x86_64-unknown-linux-musl/release/evp_helper_tool"),
-        manifest_dir.join("target/debug/evp_helper_tool"),
-        manifest_dir.join("target/release/evp_helper_tool"),
-    ];
-    for candidate in &candidates {
-        if candidate.exists() {
-            return candidate.to_string_lossy().into_owned();
+    if let Some(p) = option_env!("CARGO_BIN_EXE_evp_helper_tool")
+        && std::path::Path::new(p).exists()
+    {
+        return p.to_string();
+    }
+
+    // Integration test executables live in `<target>/<profile>/deps/<test_bin>`;
+    // workspace binaries built under the same profile live in `<target>/<profile>/`.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(deps_dir) = exe.parent()
+    {
+        let sibling = deps_dir.join("evp_helper_tool");
+        if sibling.exists() {
+            return sibling.to_string_lossy().into_owned();
+        }
+        if let Some(profile_dir) = deps_dir.parent() {
+            let parent_bin = profile_dir.join("evp_helper_tool");
+            if parent_bin.exists() {
+                return parent_bin.to_string_lossy().into_owned();
+            }
         }
     }
-    // Fallback
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut target_roots = vec![manifest_dir.join("target")];
+    if let Some(custom_td) = std::env::var_os("CARGO_TARGET_DIR") {
+        target_roots.insert(0, std::path::PathBuf::from(custom_td));
+    }
+    for td in target_roots {
+        for rel in [
+            "release/evp_helper_tool",
+            "debug/evp_helper_tool",
+            "aarch64-apple-darwin/release/evp_helper_tool",
+            "aarch64-apple-darwin/debug/evp_helper_tool",
+            "x86_64-apple-darwin/release/evp_helper_tool",
+            "x86_64-apple-darwin/debug/evp_helper_tool",
+            "x86_64-unknown-linux-musl/release/evp_helper_tool",
+            "x86_64-unknown-linux-musl/debug/evp_helper_tool",
+        ] {
+            let candidate = td.join(rel);
+            if candidate.exists() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+
     "evp_helper_tool".to_string()
 }

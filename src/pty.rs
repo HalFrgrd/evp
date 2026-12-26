@@ -20,11 +20,16 @@ use anyhow::{Context, Result, bail};
 use libghostty_vt::Terminal;
 use nix::{
     errno::Errno,
-    fcntl::{self, OFlag},
+    fcntl::{self, FdFlag, OFlag},
+    poll::{PollFd, PollFlags, PollTimeout, poll},
     pty::{ForkptyResult, Winsize},
     sys::{signal, wait},
     unistd::Pid,
 };
+
+/// Maximum bytes drained from the PTY per scheduler iteration so a flood
+/// (e.g. `yes` or stress output) cannot starve frame deadlines or `Wait` timeouts.
+const MAX_DRAIN_BYTES_PER_TICK: usize = 256 * 1024;
 
 /// Master side of the pseudo-terminal.
 pub struct Pty(OwnedFd);
@@ -74,7 +79,6 @@ impl Pty {
         mimic_vhs: bool,
     ) -> Result<(Self, Child)> {
         let _timer = crate::telemetry::ScopeTimer::new("pty_spawn");
-        // Resolved command list and environment variables
         let mut shell_cmd = Vec::new();
         let mut extra_envs = Vec::new();
 
@@ -84,7 +88,7 @@ impl Pty {
                     let raw = raw.trim();
                     let parts = parse_shell_command(raw)?;
                     if parts.len() != 1 {
-                        bail!("shell command has more than one word: `{}`", raw);
+                        bail!("shell command has more than one word: `{raw}`");
                     }
                     parts[0].clone()
                 }
@@ -172,82 +176,109 @@ impl Pty {
             }
         }
 
+        // Prepare the child Command completely BEFORE forkpty() so the forked
+        // child avoids post-fork heap allocation and `getenv` lock contention.
+        let program = &shell_cmd[0];
+        let mut cmd = Command::new(program);
+        if shell_cmd.len() > 1 {
+            cmd.args(&shell_cmd[1..]);
+        }
+        cmd.arg0(command_arg0(program));
+        cmd.env("TERM", "xterm-256color");
+
+        #[cfg(target_os = "macos")]
+        cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
+
+        let is_utf8_locale = |val: &str| -> bool {
+            let val_lower = val.to_ascii_lowercase();
+            val_lower.contains("utf-8") || val_lower.contains("utf8")
+        };
+
+        let get_effective_env = |name: &str| -> Option<String> {
+            env.iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var(name).ok())
+                .filter(|v| !v.is_empty())
+        };
+
+        let explicit_locale_in_tape = env
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "LC_ALL" | "LC_CTYPE" | "LANG"));
+
+        let has_utf8 = if let Some(lc_all) = get_effective_env("LC_ALL") {
+            is_utf8_locale(&lc_all)
+        } else if let Some(lc_ctype) = get_effective_env("LC_CTYPE") {
+            is_utf8_locale(&lc_ctype)
+        } else if let Some(lang) = get_effective_env("LANG") {
+            is_utf8_locale(&lang)
+        } else {
+            false
+        };
+
+        if !has_utf8 && !explicit_locale_in_tape {
+            #[cfg(target_os = "macos")]
+            let fallback_locale = "en_US.UTF-8";
+            #[cfg(not(target_os = "macos"))]
+            let fallback_locale = "C.UTF-8";
+
+            cmd.env("LANG", fallback_locale);
+            if std::env::var_os("LC_ALL").is_some_and(|v| !v.is_empty()) {
+                cmd.env("LC_ALL", fallback_locale);
+            }
+        }
+
+        for (k, v) in &extra_envs {
+            cmd.env(k, v);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+
+        // Create a CLOEXEC pipe to detect execvp failures synchronously without
+        // a 15ms sleep or prematurely waitpid-reaping fast-exiting commands.
+        let (exec_err_rd, exec_err_wr) = nix::unistd::pipe().context("creating exec status pipe")?;
+        fcntl::fcntl(&exec_err_rd, fcntl::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        fcntl::fcntl(&exec_err_wr, fcntl::F_SETFD(FdFlag::FD_CLOEXEC))?;
+
         let ws = size.to_winsize();
         match unsafe { nix::pty::forkpty(&ws, None) }.context("forkpty failed")? {
             ForkptyResult::Child => {
-                let program = &shell_cmd[0];
-                let mut cmd = Command::new(program);
-                if shell_cmd.len() > 1 {
-                    cmd.args(&shell_cmd[1..]);
-                }
-                cmd.arg0(command_arg0(program));
-
-                cmd.env("TERM", "xterm-256color");
-
-                let is_utf8_locale = |val: &str| -> bool {
-                    let val_lower = val.to_lowercase();
-                    val_lower.contains("utf-8") || val_lower.contains("utf8")
-                };
-
-                let get_effective_env = |name: &str| -> Option<String> {
-                    if let Some((_, v)) = env.iter().find(|(k, _)| k == name) {
-                        Some(v.clone())
-                    } else {
-                        std::env::var(name).ok()
-                    }
-                };
-
-                let has_utf8 = {
-                    if let Some(lc_all) = get_effective_env("LC_ALL") {
-                        is_utf8_locale(&lc_all)
-                    } else if let Some(lc_ctype) = get_effective_env("LC_CTYPE") {
-                        is_utf8_locale(&lc_ctype)
-                    } else if let Some(lang) = get_effective_env("LANG") {
-                        is_utf8_locale(&lang)
-                    } else {
-                        false
-                    }
-                };
-
-                if !has_utf8 {
-                    cmd.env("LANG", "C.UTF-8");
-                    cmd.env("LC_ALL", "C.UTF-8");
-                }
-
-                // Apply VHS-specific envs first
-                for (k, v) in &extra_envs {
-                    cmd.env(k, v);
-                }
-
-                // Apply user-specified envs next, which will override the VHS defaults if they match
-                for (k, v) in env {
-                    cmd.env(k, v);
-                }
-                let _ = cmd.exec();
-                std::process::exit(127);
+                drop(exec_err_rd);
+                let err = cmd.exec();
+                let code = err.raw_os_error().unwrap_or(127).to_ne_bytes();
+                let _ = nix::unistd::write(&exec_err_wr, &code);
+                drop(exec_err_wr);
+                unsafe { nix::libc::_exit(127) };
             }
             ForkptyResult::Parent { child, master: fd } => {
+                drop(exec_err_wr);
+
+                let mut err_buf = [0u8; 4];
+                let read_len = loop {
+                    match nix::unistd::read(&exec_err_rd, &mut err_buf) {
+                        Ok(n) => break n,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => break 0,
+                    }
+                };
+                drop(exec_err_rd);
+
+                if read_len == 4 {
+                    let raw_errno = i32::from_ne_bytes(err_buf);
+                    let mut child_guard = Child::Active(child);
+                    child_guard.kill_and_reap();
+                    let io_err = std::io::Error::from_raw_os_error(raw_errno);
+                    bail!(
+                        "shell program `{program}` failed to launch ({io_err}; command not found or exited with 127)"
+                    );
+                }
+
                 // Non‑blocking so reads return EAGAIN when the kernel buffer
                 // drains rather than blocking the scheduler loop.
                 let raw_flags = fcntl::fcntl(&fd, fcntl::F_GETFL)?;
                 let flags = OFlag::from_bits_retain(raw_flags) | OFlag::O_NONBLOCK;
                 fcntl::fcntl(&fd, fcntl::F_SETFL(flags))?;
-
-                // Wait a tiny bit to check if child failed to exec or exited immediately
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
-                    Ok(nix::sys::wait::WaitStatus::Exited(_, status)) => {
-                        if status == 127 {
-                            bail!(
-                                "shell program failed to launch (command not found or exited with 127)"
-                            );
-                        }
-                    }
-                    Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => {
-                        bail!("shell program crashed immediately (signaled {})", sig);
-                    }
-                    _ => {}
-                }
 
                 Ok((Self(fd), Child::Active(child)))
             }
@@ -270,19 +301,18 @@ impl Pty {
         Ok(Self(fd))
     }
 
-    /// Drain all currently available output into the terminal's VT parser.
-    pub fn drain_into<F>(&self, term: &mut Terminal<'_>, mut on_data: F) -> Result<(), PtyError>
-    where
-        F: FnMut(&[u8]),
-    {
+    /// Drain currently available PTY output into the terminal's VT parser
+    /// (up to `MAX_DRAIN_BYTES_PER_TICK` so continuous floods cannot starve
+    /// frame deadlines or scheduled events).
+    pub fn drain_into(&self, term: &mut Terminal<'_>) -> Result<(), PtyError> {
         let mut buf = [0u8; 8192];
-        loop {
+        let mut drained = 0usize;
+        while drained < MAX_DRAIN_BYTES_PER_TICK {
             match nix::unistd::read(&self.0, &mut buf) {
                 Ok(0) => return Err(PtyError::EndOfStream),
                 Ok(n) => {
-                    let data = &buf[..n];
-                    on_data(data);
-                    term.vt_write(data);
+                    term.vt_write(&buf[..n]);
+                    drained += n;
                 }
                 Err(Errno::EAGAIN) => return Ok(()),
                 Err(Errno::EINTR) => continue,
@@ -290,15 +320,26 @@ impl Pty {
                 Err(e) => return Err(PtyError::Other(e)),
             }
         }
+        Ok(())
     }
 
-    /// Best-effort write – drops trailing data on EAGAIN to match the
-    /// behaviour of typical terminal emulators under back-pressure.
+    /// Write `data` to the PTY master, polling briefly on `EAGAIN` so bursts
+    /// exceeding macOS's 1024-byte `TTYHOG` queue aren't silently truncated.
     pub fn write(&self, mut data: &[u8]) {
         while !data.is_empty() {
             match nix::unistd::write(&self.0, data) {
+                Ok(0) => break,
                 Ok(n) => data = &data[n..],
                 Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => {
+                    let mut pfd = [PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)];
+                    match poll(&mut pfd, PollTimeout::from(50u16)) {
+                        Ok(0) => break,
+                        Ok(_) => continue,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => break,
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -330,6 +371,38 @@ fn command_arg0(program: impl AsRef<std::ffi::OsStr>) -> OsString {
 
 fn parse_shell_command(input: &str) -> Result<Vec<String>> {
     shell_words::split(input).with_context(|| format!("invalid shell command: `{input}`"))
+}
+
+/// Lifecycle wrapper that ensures we terminate the entire PTY process group and
+/// reap the child on drop.
+pub enum Child {
+    Active(Pid),
+    Reaped,
+}
+
+impl Child {
+    pub fn kill_and_reap(&mut self) {
+        if let Child::Active(pid) = *self {
+            // `forkpty` makes `pid` the session and process-group leader; kill
+            // the process group first so child commands spawned by the shell
+            // do not survive as orphans holding the slave PTY open.
+            let _ = signal::killpg(pid, signal::Signal::SIGKILL);
+            let _ = signal::kill(pid, signal::Signal::SIGKILL);
+            loop {
+                match wait::waitpid(pid, None) {
+                    Err(Errno::EINTR) => continue,
+                    _ => break,
+                }
+            }
+            *self = Child::Reaped;
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
 }
 
 #[cfg(test)]
@@ -371,8 +444,6 @@ mod tests {
 
     #[test]
     fn test_pty_spawn_sets_utf8_locale_if_missing() {
-        use super::{Pty, PtySize};
-
         let (pty, _child) = Pty::spawn(
             Some("printenv LANG"),
             &[],
@@ -389,9 +460,8 @@ mod tests {
         let mut buf = [0u8; 1024];
         let mut output = String::new();
         let mut attempts = 0;
-        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(pty.fd()) };
         loop {
-            match nix::unistd::read(&fd, &mut buf) {
+            match nix::unistd::read(pty.as_fd(), &mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     output.push_str(&String::from_utf8_lossy(&buf[..n]));
@@ -421,37 +491,19 @@ mod tests {
             px_h: 380,
         };
 
-        // Multi-word shells are rejected
         let res = Pty::spawn(Some("bash --norc"), &[], size, true);
         match res {
             Err(e) => assert!(e.to_string().contains("more than one word")),
             _ => panic!("Expected error, got Ok"),
         }
 
-        // Unsupported shells are rejected
         let res = Pty::spawn(Some("unknown_shell_xyz"), &[], size, true);
         match res {
             Err(e) => assert!(e.to_string().contains("invalid shell")),
             _ => panic!("Expected error, got Ok"),
         }
 
-        // Supported shell (single-word) is accepted
         let res = Pty::spawn(Some("bash"), &[], size, true);
         assert!(res.is_ok());
-    }
-}
-
-/// Lifecycle wrapper that ensures we reap the child on drop.
-pub enum Child {
-    Active(Pid),
-    Reaped,
-}
-
-impl Drop for Child {
-    fn drop(&mut self) {
-        if let Child::Active(pid) = *self {
-            let _ = signal::kill(pid, signal::SIGKILL);
-            let _ = wait::waitpid(pid, None);
-        }
     }
 }

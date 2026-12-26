@@ -3,7 +3,7 @@
 Output keys.gif
 Output keys.svg
 
-Set Shell ./target/x86_64-unknown-linux-musl/release/evp_helper_tool key
+Set Shell evp_helper_tool key
 Set Width 900
 Set Height 400
 Set FontSize 18

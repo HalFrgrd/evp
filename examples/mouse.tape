@@ -6,7 +6,7 @@ Output mouse.gif
 Output mouse.svg
 
 
-Set Shell ./target/x86_64-unknown-linux-musl/release/evp_helper_tool mouse
+Set Shell evp_helper_tool mouse
 Set Width 1200
 Set Height 600
 Set FontSize 20
