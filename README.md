@@ -1,4 +1,4 @@
-# EVP
+# evp
 
 <div align="center">
 
@@ -6,15 +6,15 @@
 [![License](https://img.shields.io/github/license/HalFrgrd/evp)](https://github.com/HalFrgrd/evp/blob/master/LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/HalFrgrd/evp)](https://github.com/HalFrgrd/evp/releases)
 
-**EVP is a CLI tool to make beautiful terminal recordings.**
+**evp is a CLI tool to make beautiful terminal recordings.**
 
 </div>
 
 > [!WARNING]
-> EVP is still a work in progress and there will be breaking changes without warning.
+> evp is still a work in progress and there will be breaking changes without warning.
 
 You create a `.tape` file and run `evp demo.tape` to produce smooth, high quality, portable GIF or SVG demos.
-EVP is a rewrite of [VHS](https://github.com/charmbracelet/vhs) with some key improvements.
+evp is a rewrite of [VHS](https://github.com/charmbracelet/vhs) with some key improvements.
 
 See it in action below:
 
@@ -22,7 +22,7 @@ See it in action below:
 
 
 ## VHS comparison
-EVP is extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
+evp extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
 - Significantly faster. No more skipped frames when creating demos in GitHub Actions!
     - Frames are written to the GIF file as the recording session runs.
     - When the recording finishes, the GIF file is instantly ready.
@@ -38,9 +38,9 @@ EVP is extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
 - Specify full shell path with arguments. e.g.:
     - `Set Shell bash --init-file test.rc`
     - `Set Shell yazi` you can specify any program, not just a shell!
-- EVP has no runtime dependencies
+- evp has no runtime dependencies
     - Prebuilt binaries are published for Linux (statically linked [musl](https://www.musl-libc.org/)), macOS (Apple Silicon & Intel), and FreeBSD
-    - A collection of useful fonts are embedded into EVP
+    - A collection of useful fonts are embedded into evp
 - Mouse support: you can script mouse clicks, dragging, movement <img src="https://github.com/HalFrgrd/evp/releases/download/assets/mouse_small.gif" alt="mouse_small" width="500" />
 - Set the terminal size by number of rows / cols or by number of pixels.
 - Coming soon: resize support
@@ -54,6 +54,20 @@ EVP is extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
 > No `sudo` required!
 ```bash
 curl -sSfL https://github.com/HalFrgrd/evp/releases/latest/download/install.sh | sh
+```
+
+### Nix
+
+With Nix flakes enabled:
+```bash
+# Run directly without installing
+nix run github:HalFrgrd/evp -- --version
+
+# Or build from a local checkout
+nix build
+
+# Enter a development shell with Rust 1.100+ and libghostty-vt pre-staged
+nix develop
 ```
 
 After installing, you can:
@@ -71,7 +85,7 @@ After installing, you can:
   ```
 
 - **Or you can run `evp record`**:
-  You can record your live terminal sessions directly to a `.tape` file and a corresponding `.gif`! EVP turns your terminal into raw mode and captures all keystrokes, mouse clicks, drags, movements, and scrolling:
+  You can record your live terminal sessions directly to a `.tape` file and a corresponding `.gif`! evp turns your terminal into raw mode and captures all keystrokes, mouse clicks, drags, movements, and scrolling:
   ```bash
   # Record your session (saves to demo.tape and demo.gif by default)
   evp record
@@ -79,15 +93,15 @@ After installing, you can:
   # Customize the outputs, shell, theme, and geometry:
   evp record --output my_demo.tape --output demo.svg --shell zsh --theme "Catppuccin Mocha" --cols 100 --rows 40
   ```
-  When you are done, simply exit the subshell (e.g., type `exit` or press `Ctrl+D`). EVP will write the formatted `demo.tape` script and `demo.gif` of your session!
+  When you are done, simply exit the subshell (e.g., type `exit` or press `Ctrl+D`). evp will write the formatted `demo.tape` script and `demo.gif` of your session!
   Then tweak `demo.tape` to your liking, and run `evp demo.tape` to produce a new GIF:
 
-  ![EVP Record Demo](https://github.com/HalFrgrd/evp/releases/download/assets/evp_record_demo.gif)
+  ![evp Record Demo](https://github.com/HalFrgrd/evp/releases/download/assets/evp_record_demo.gif)
 
 
 
-### Using EVP in CI
-For automated rendering in workflows, pipelines, or containers, see [EVP in CI](docs/ci.md).
+### Using evp in CI
+For automated rendering in workflows, pipelines, or containers, see [evp in CI](docs/ci.md).
 
 ### Architecture
 For internals on the PTY runner, streaming renderers, and `evp record`, see [Architecture](docs/architecture.md).
@@ -95,7 +109,7 @@ For internals on the PTY runner, streaming renderers, and `evp record`, see [Arc
 
 
 ## Technology
-EVP runs a shell inside an embedded [libghostty](https://ghostty.org) terminal.
+evp runs a shell inside an embedded [libghostty](https://ghostty.org) terminal.
 This allows us to support advanced terminal features in a headless environment such as: complex key combinations; key press and key release events; mouse input support; legacy escape codes; Kitty image protocol (coming soon!).
 
 The SVG animations use [SMIL](https://developer.mozilla.org/en-US/docs/Web/SVG/Guides/SVG_animation_with_SMIL).
@@ -110,7 +124,7 @@ This yields exceptionally small GIF file sizes.
 
 ## Script Reference
 
-EVP supports a superset of VHS `.tape` script language. Below is a complete template of all supported commands, settings, and events in the EVP `.tape` script language:
+evp supports a superset of VHS `.tape` script language. Below is a complete template of all supported commands, settings, and events in the evp `.tape` script language:
 
 <!-- START_REF_SCRIPT -->
 ```elixir
@@ -125,7 +139,7 @@ Source common.tape                  # Inline another tape file
 
 # --- Window & Font Settings ---
 Set Shell bash                      # Configure shell execution path (e.g. bash, zsh, fish)
-Set Shell bash --norc               # EVP supports any command as the "shell"
+Set Shell bash --norc               # evp supports any command as the "shell"
 Set Shell yazi                      # You can boot right into your TUI
 
 Set Theme "Catppuccin Mocha"        # Apply a predefined colour theme (run `evp themes` to discover themes)
@@ -203,11 +217,11 @@ Unfortunately, GitHub doesn't support embeddable SVGs in such a way that you can
 
 ### VHS
 
-EVP is based on the [VHS](https://github.com/charmbracelet/vhs) project.
-They share little code but EVP does try use the same `.tape` file format.
+evp is based on the [VHS](https://github.com/charmbracelet/vhs) project.
+They share little code but evp does try to use the same `.tape` file format.
 
 The colour themes in [`assets/vhs-themes.json`](assets/vhs-themes.json) are taken from the [VHS](https://github.com/charmbracelet/vhs) project and are licensed under the MIT License. See [licenses/VHS-MIT.txt](licenses/VHS-MIT.txt) for the full license.
 
 ### Font providers
 
-Some fonts are embedded inside the EVP binary. See licenses in [license](licenses/) for the full license text.
+Some fonts are embedded inside the evp binary. See licenses in [license](licenses/) for the full license text.

@@ -1,4 +1,6 @@
 /target
+/result
+/result-*
 *.gif
 *.svg
 # buildx local-output extraction directory (kept ignored if recreated)

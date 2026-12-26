@@ -237,11 +237,14 @@ impl Pty {
 
         // Create a CLOEXEC pipe to detect execvp failures synchronously without
         // a 15ms sleep or prematurely waitpid-reaping fast-exiting commands.
+        eprintln!("DBG 1 before pipe");
         let (exec_err_rd, exec_err_wr) =
             nix::unistd::pipe().context("creating exec status pipe")?;
+        eprintln!("DBG 2 before fcntl");
         fcntl::fcntl(&exec_err_rd, fcntl::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl::fcntl(&exec_err_wr, fcntl::F_SETFD(FdFlag::FD_CLOEXEC))?;
 
+        eprintln!("DBG 3 before forkpty");
         let ws = size.to_winsize();
         match unsafe { nix::pty::forkpty(&ws, None) }.context("forkpty failed")? {
             ForkptyResult::Child => {
@@ -253,6 +256,7 @@ impl Pty {
                 unsafe { nix::libc::_exit(127) };
             }
             ForkptyResult::Parent { child, master: fd } => {
+                eprintln!("DBG 4 in parent");
                 drop(exec_err_wr);
 
                 let mut err_buf = [0u8; 4];
@@ -264,6 +268,7 @@ impl Pty {
                     }
                 };
                 drop(exec_err_rd);
+                eprintln!("DBG 5 read_len={read_len}");
 
                 if read_len == 4 {
                     let raw_errno = i32::from_ne_bytes(err_buf);
