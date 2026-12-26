@@ -12,55 +12,159 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Fast CI release profile: keeps full O3 runtime speed for tests & examples
+  # while avoiding slow single-threaded fat LTO links (release.yml keeps fat LTO).
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    name: Build and Test in Docker
+  build:
+    name: Build, Fmt & Clippy
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Docker Buildx
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools pkg-config
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-musl
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-musl
+
+      - name: Cache prebuilt libghostty
+        id: libghostty-cache
+        uses: actions/cache@v6
+        with:
+          path: assets/libghostty
+          key: libghostty-x86_64-musl-${{ hashFiles('ci/libghostty-pkgconfig.Dockerfile') }}
+
+      - name: Set up Docker Buildx (libghostty cache miss)
+        if: steps.libghostty-cache.outputs.cache-hit != 'true'
         uses: docker/setup-buildx-action@v4
 
-      - name: Run Build and Test
-        uses: docker/bake-action@v7
-        with:
-          files: docker-bake.hcl
-          targets: |
-            test
-            evp
-          set: |
-            evp.output=type=local,dest=docker/build
-            *.cache-from=type=gha
-            *.cache-to=type=gha,mode=max
+      - name: Build libghostty pkg-config bundle (cache miss)
+        if: steps.libghostty-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf assets/libghostty
+          docker buildx bake \
+            --set extract-libghostty.cache-from=type=gha,scope=libghostty-pkgconfig-x86_64-unknown-linux-musl \
+            --set extract-libghostty.cache-to=type=gha,scope=libghostty-pkgconfig-x86_64-unknown-linux-musl,mode=min \
+            extract-libghostty
+
+      - name: Check formatting and Clippy
         env:
           VERGEN_GIT_SHA: ${{ github.sha }}
           VERGEN_GIT_BRANCH: ${{ github.ref_name }}
           VERGEN_GIT_COMMIT_DATE: ${{ github.event.head_commit.timestamp }}
           VERGEN_GIT_DIRTY: "false"
-
-      - name: Test subcommands on runner
         run: |
-          chmod +x docker/build/evp docker/build/xtask
-          docker/build/evp print-ref-script > test-ci.tape
-          docker/build/evp test-ci.tape --output test-ci.gif
+          cargo fmt --check
+          cargo clippy --workspace --all-targets --target x86_64-unknown-linux-musl -- -D warnings
 
-      - name: Upload xtask binary
+      - name: Build static release binaries
+        env:
+          VERGEN_GIT_SHA: ${{ github.sha }}
+          VERGEN_GIT_BRANCH: ${{ github.ref_name }}
+          VERGEN_GIT_COMMIT_DATE: ${{ github.event.head_commit.timestamp }}
+          VERGEN_GIT_DIRTY: "false"
+        run: |
+          cargo build --workspace --release --target x86_64-unknown-linux-musl
+          mkdir -p ci-binaries
+          cp target/x86_64-unknown-linux-musl/release/evp ci-binaries/evp
+          cp target/x86_64-unknown-linux-musl/release/evp_helper_tool ci-binaries/evp_helper_tool
+          cp target/x86_64-unknown-linux-musl/release/xtask ci-binaries/xtask
+
+      - name: Upload built binaries
         uses: actions/upload-artifact@v7
         with:
-          name: xtask-binary
-          path: docker/build/xtask
+          name: ci-binaries
+          path: ci-binaries/*
           if-no-files-found: error
+
+  test:
+    name: Test & Smoke Check
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools pkg-config
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-musl
+          save-if: false
+
+      - name: Restore prebuilt libghostty
+        id: libghostty-cache
+        uses: actions/cache@v6
+        with:
+          path: assets/libghostty
+          key: libghostty-x86_64-musl-${{ hashFiles('ci/libghostty-pkgconfig.Dockerfile') }}
+
+      - name: Set up Docker Buildx (libghostty cache miss)
+        if: steps.libghostty-cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build libghostty fallback (cache miss)
+        if: steps.libghostty-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf assets/libghostty
+          docker buildx bake \
+            --set extract-libghostty.cache-from=type=gha,scope=libghostty-pkgconfig-x86_64-unknown-linux-musl \
+            extract-libghostty
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v7
+        with:
+          name: ci-binaries
+          path: ${{ runner.temp }}/ci-binaries
+
+      - name: Run workspace tests and smoke check
+        env:
+          VERGEN_GIT_SHA: ${{ github.sha }}
+          VERGEN_GIT_BRANCH: ${{ github.ref_name }}
+          VERGEN_GIT_COMMIT_DATE: ${{ github.event.head_commit.timestamp }}
+          VERGEN_GIT_DIRTY: "false"
+        run: |
+          chmod +x "${{ runner.temp }}/ci-binaries/"*
+          export PATH="${{ runner.temp }}/ci-binaries:${PATH}"
+          cargo test --workspace --release --target x86_64-unknown-linux-musl -- --test-threads=1
+          evp print-ref-script > "${{ runner.temp }}/test-ci.tape"
+          evp "${{ runner.temp }}/test-ci.tape" --output "${{ runner.temp }}/test-ci.gif"
+          test -s "${{ runner.temp }}/test-ci.gif"
 
   render-examples-matrix:
     name: Render Example (${{ matrix.example }})
-    needs: build-and-test
+    needs: build
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
@@ -88,34 +192,51 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build example in Docker
-        uses: docker/bake-action@v7
+      - name: Download built binaries
+        uses: actions/download-artifact@v7
         with:
-          files: docker-bake.hcl
-          targets: example-${{ matrix.example }}
-          set: |
-            *.output=type=local,dest=${{ runner.temp }}/docker/examples
-            *.cache-from=type=gha
-            *.cache-to=type=gha,mode=min
-        env:
-          VERGEN_GIT_SHA: ${{ github.sha }}
-          VERGEN_GIT_BRANCH: ${{ github.ref_name }}
-          VERGEN_GIT_COMMIT_DATE: ${{ github.event.head_commit.timestamp }}
-          VERGEN_GIT_DIRTY: "false"
+          name: ci-binaries
+          path: ${{ runner.temp }}/ci-binaries
+
+      - name: Render example
+        run: |
+          set -euo pipefail
+          chmod +x "${{ runner.temp }}/ci-binaries/"*
+          export PATH="${{ runner.temp }}/ci-binaries:${PATH}"
+
+          if [ "${{ matrix.example }}" = "evp_demo" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends vim
+          fi
+
+          work_dir="${{ runner.temp }}/work"
+          home_dir="${{ runner.temp }}/home"
+          out_dir="${{ runner.temp }}/examples-out"
+          mkdir -p "$work_dir" "$home_dir" "$out_dir"
+          cp -r examples "$work_dir/"
+
+          # Match ci/example.Dockerfile prompt & clean HOME so runner dotfiles don't leak.
+          export HOME="$home_dir"
+          export HOSTNAME="my-hostname"
+          export PS1='\[\e[38;2;90;86;224m\]> \[\e[0m\]'
+          printf 'export PS1="\\[\\e[38;2;90;86;224m\\]> \\[\\e[0m\\]"\n' > "$HOME/.bashrc"
+
+          cd "$work_dir"
+          evp "examples/${{ matrix.example }}.tape" \
+            --output "$out_dir/${{ matrix.example }}.gif" \
+            --output "$out_dir/${{ matrix.example }}.svg" \
+            --output "$out_dir/${{ matrix.example }}.stats"
 
       - name: Upload example artifacts
         uses: actions/upload-artifact@v7
         with:
           name: example-build-${{ matrix.example }}
-          path: ${{ runner.temp }}/docker/examples/*
+          path: ${{ runner.temp }}/examples-out/*
           if-no-files-found: error
 
   publish-examples-release:
     name: Consolidate and Publish Examples
-    needs: render-examples-matrix
+    needs: [build, test, render-examples-matrix]
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
@@ -125,25 +246,25 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           pattern: example-build-*
-          path: ${{ runner.temp }}/docker/examples
+          path: ${{ runner.temp }}/examples-out
           merge-multiple: true
 
-      - name: Download xtask binary
+      - name: Download built binaries
         uses: actions/download-artifact@v7
         with:
-          name: xtask-binary
-          path: ${{ runner.temp }}/xtask-bin
+          name: ci-binaries
+          path: ${{ runner.temp }}/ci-binaries
 
       - name: Generate performance stats summary
         run: |
-          chmod +x "${{ runner.temp }}/xtask-bin/xtask"
-          "${{ runner.temp }}/xtask-bin/xtask" examples summary --dir "${{ runner.temp }}/docker/examples"
+          chmod +x "${{ runner.temp }}/ci-binaries/xtask"
+          "${{ runner.temp }}/ci-binaries/xtask" examples summary --dir "${{ runner.temp }}/examples-out"
 
       - name: Upload examples performance stats
         uses: actions/upload-artifact@v7
         with:
           name: examples-performance-stats
-          path: ${{ runner.temp }}/docker/examples/*.stats
+          path: ${{ runner.temp }}/examples-out/*.stats
           if-no-files-found: warn
 
       - name: Upload to the `assets` release
@@ -161,8 +282,8 @@ jobs:
 
             Last build: ${{ github.sha }}
           files: |
-            ${{ runner.temp }}/docker/examples/*.gif
-            ${{ runner.temp }}/docker/examples/*.svg
+            ${{ runner.temp }}/examples-out/*.gif
+            ${{ runner.temp }}/examples-out/*.svg
           fail_on_unmatched_files: true
           make_latest: "false"
           token: ${{ secrets.GITHUB_TOKEN }}
