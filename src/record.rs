@@ -1,11 +1,10 @@
+use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use libghostty_vt::{
-    Terminal,
-    render::{CellIterator, RenderState, RowIterator},
-};
+use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use nix::sys::termios::{self, SetArg, Termios};
 use ratatui::{
     Terminal as RatatuiTerminal,
     backend::TerminaBackend,
@@ -17,83 +16,17 @@ use ratatui::{
 use tracing::{info, warn};
 use unicode_width::UnicodeWidthChar;
 
-use crate::keys::KeyTranslator;
+use crate::keys::{KeyTranslator, MouseEncodeRequest, MouseTranslator};
 use crate::pty::{Pty, PtySize};
-use crate::recording::MouseState;
+use crate::recording::{MouseState, RawFrame, style_flags};
 use crate::render_common::RenderOptions;
 use crate::renderer;
-use crate::runner::{apply_theme, capture, derive_options};
+use crate::runner::{capture, derive_options, encode_paste_bytes, init_terminal};
 use crate::script::{
-    Event, KeyAction, KeySpec, ModSet, MouseAction, MouseButton, NamedKey, Settings,
+    Event, KeyAction, KeySpec, ModSet, MouseAction, MouseButton, NamedKey, ScrollDirection,
+    Settings,
 };
 use crate::style::Theme;
-use easing_function::easings::StandardEasing;
-
-/// Dynamic mouse coordinate encoder using libghostty's mouse event protocol
-fn encode_mouse_event(
-    action: MouseAction,
-    button: Option<MouseButton>,
-    col: u16,
-    row: u16,
-    pixel_coords: Option<(u16, u16)>,
-    terminal: &Terminal<'_>,
-    cell_width_px: u32,
-    cell_height_px: u32,
-    cols: u16,
-    rows: u16,
-) -> Result<Vec<u8>> {
-    let pos = if let Some((x_px, y_px)) = pixel_coords {
-        libghostty_vt::mouse::Position {
-            x: x_px as f32,
-            y: y_px as f32,
-        }
-    } else {
-        let x = (col as f32 * cell_width_px as f32) + (cell_width_px as f32 / 2.0);
-        let y = (row as f32 * cell_height_px as f32) + (cell_height_px as f32 / 2.0);
-        libghostty_vt::mouse::Position { x, y }
-    };
-
-    let mut encoder = libghostty_vt::mouse::Encoder::new()?;
-    encoder.set_options_from_terminal(terminal);
-
-    let size = libghostty_vt::mouse::EncoderSize {
-        screen_width: cols as u32 * cell_width_px,
-        screen_height: rows as u32 * cell_height_px,
-        cell_width: cell_width_px,
-        cell_height: cell_height_px,
-        padding_top: 0,
-        padding_bottom: 0,
-        padding_right: 0,
-        padding_left: 0,
-    };
-    encoder.set_size(size)?;
-
-    let any_pressed = match action {
-        MouseAction::Press => true,
-        MouseAction::Release => false,
-        MouseAction::Motion => button.is_some(),
-    };
-    encoder.set_any_button_pressed(any_pressed);
-
-    let mut mouse_event = libghostty_vt::mouse::Event::new()?;
-    mouse_event.set_action(match action {
-        MouseAction::Press => libghostty_vt::mouse::Action::Press,
-        MouseAction::Release => libghostty_vt::mouse::Action::Release,
-        MouseAction::Motion => libghostty_vt::mouse::Action::Motion,
-    });
-    mouse_event.set_button(button.map(|b| match b {
-        MouseButton::Left => libghostty_vt::mouse::Button::Left,
-        MouseButton::Right => libghostty_vt::mouse::Button::Right,
-        MouseButton::Middle => libghostty_vt::mouse::Button::Middle,
-        MouseButton::WheelUp => libghostty_vt::mouse::Button::Four,
-        MouseButton::WheelDown => libghostty_vt::mouse::Button::Five,
-    }));
-    mouse_event.set_position(pos);
-
-    let mut buf = vec![0u8; 64];
-    let len = encoder.encode(&mouse_event, &mut buf)?;
-    Ok(buf[..len].to_vec())
-}
 
 fn map_termina_key(event: termina::event::KeyEvent) -> Option<(NamedKey, ModSet)> {
     let key = match event.code {
@@ -112,6 +45,18 @@ fn map_termina_key(event: termina::event::KeyEvent) -> Option<(NamedKey, ModSet)
         termina::event::KeyCode::PageDown => NamedKey::PageDown,
         termina::event::KeyCode::Home => NamedKey::Home,
         termina::event::KeyCode::End => NamedKey::End,
+        termina::event::KeyCode::F(1) => NamedKey::F1,
+        termina::event::KeyCode::F(2) => NamedKey::F2,
+        termina::event::KeyCode::F(3) => NamedKey::F3,
+        termina::event::KeyCode::F(4) => NamedKey::F4,
+        termina::event::KeyCode::F(5) => NamedKey::F5,
+        termina::event::KeyCode::F(6) => NamedKey::F6,
+        termina::event::KeyCode::F(7) => NamedKey::F7,
+        termina::event::KeyCode::F(8) => NamedKey::F8,
+        termina::event::KeyCode::F(9) => NamedKey::F9,
+        termina::event::KeyCode::F(10) => NamedKey::F10,
+        termina::event::KeyCode::F(11) => NamedKey::F11,
+        termina::event::KeyCode::F(12) => NamedKey::F12,
         termina::event::KeyCode::Modifier(m) => match m {
             termina::event::ModifierKeyCode::LeftShift
             | termina::event::ModifierKeyCode::RightShift => NamedKey::Shift,
@@ -134,6 +79,13 @@ fn map_termina_key(event: termina::event::KeyEvent) -> Option<(NamedKey, ModSet)
     };
 
     Some((key, mods))
+}
+
+fn is_bare_modifier(key: NamedKey) -> bool {
+    matches!(
+        key,
+        NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super
+    )
 }
 
 fn map_termina_mods(modifiers: termina::event::Modifiers) -> ModSet {
@@ -189,10 +141,9 @@ fn flush_char_buffer(
 ) {
     if !char_buffer.is_empty() {
         recorded_events.push(Event::Type {
-            text: char_buffer.clone(),
+            text: std::mem::take(char_buffer),
             delay: Duration::from_millis(50),
         });
-        char_buffer.clear();
         *last_event_time = Instant::now();
     }
 }
@@ -210,21 +161,20 @@ fn format_size(bytes: u64) -> String {
     }
 
     let formatted = if bytes_f >= 99.95 {
-        format!("{:.0}", bytes_f)
+        format!("{bytes_f:.0}")
     } else if bytes_f >= 9.995 {
-        format!("{:.1}", bytes_f)
+        format!("{bytes_f:.1}")
     } else {
-        format!("{:.2}", bytes_f)
+        format!("{bytes_f:.2}")
     };
 
     if formatted.starts_with("1000") && i < units.len() - 1 {
         format!("1.00{}", units[i + 1])
     } else {
-        format!("{}{}", formatted, units[i])
+        format!("{formatted}{}", units[i])
     }
 }
 
-/// Renders the host terminal state utilizing Ratatui's canvas drawing and text formatting backend
 struct HeaderLayoutResult {
     height: u16,
     click_cells: Vec<(u16, u16)>,
@@ -262,36 +212,38 @@ fn layout_header(
     let seconds_str = format!("{}s", elapsed.as_secs());
     let size_str = format_size(out_size);
     let prefix_text = format!(
-        " EVP recording active ({}) [{}: {}]. To stop recording, exit the program or ",
-        seconds_str, out_filename, size_str
+        " EVP recording active ({seconds_str}) [{out_filename}: {size_str}]. To stop recording, exit the program or "
     );
     let click_text = "click here";
     let suffix_text = ".";
 
-    let parts = vec![
-        (dot_text.to_string(), dot_style, false),
-        (prefix_text, normal_style, false),
-        (click_text.to_string(), click_style, true),
-        (suffix_text.to_string(), normal_style, false),
+    let parts = [
+        (dot_text, dot_style, false),
+        (prefix_text.as_str(), normal_style, false),
+        (click_text, click_style, true),
+        (suffix_text, normal_style, false),
     ];
 
     for (text, style, is_click) in parts {
         for c in text.chars() {
-            if x >= area.x + width {
+            let cw = (c.width().unwrap_or(1) as u16).max(1);
+            if x + cw > area.x + width {
                 x = area.x;
                 y += 1;
             }
-            if let Some(ref mut b) = buf {
-                if y < area.y + area.height {
-                    let cell = &mut b[(x, y)];
-                    cell.set_char(c);
-                    cell.set_style(style);
-                }
+            if let Some(ref mut b) = buf
+                && y < area.y + area.height
+            {
+                let cell = &mut b[(x, y)];
+                cell.set_char(c);
+                cell.set_style(style);
             }
             if is_click {
-                click_cells.push((x, y));
+                for offset in 0..cw {
+                    click_cells.push((x + offset, y));
+                }
             }
-            x += 1;
+            x += cw;
         }
     }
 
@@ -303,7 +255,7 @@ fn layout_header(
 
 fn draw_terminal_state(
     ratatui_term: &mut RatatuiTerminal<TerminaBackend<termina::PlatformTerminal>>,
-    frame: &crate::recording::RawFrame,
+    frame: &RawFrame,
     elapsed: Duration,
     host_mouse_pos: Option<(u16, u16)>,
     out_filename: &str,
@@ -315,7 +267,6 @@ fn draw_terminal_state(
     ratatui_term.draw(|f| {
         let show_dot = (elapsed.as_millis() % 1000) < 500;
 
-        // 1. Dry run to calculate header height and hover state
         let is_hovered = if let Some((m_col, m_row)) = host_mouse_pos {
             let dry_run = layout_header(
                 None,
@@ -345,17 +296,17 @@ fn draw_terminal_state(
         let show_logs = f.area().height >= header_height + 1 + frame.rows + 1 + 3;
         let constraints = if show_logs {
             vec![
-                Constraint::Length(header_height), // Dynamic Header
-                Constraint::Length(1),             // Divider 1
-                Constraint::Length(frame.rows),    // Terminal body
-                Constraint::Length(1),             // Divider 2
-                Constraint::Min(0),                // Log panel
+                Constraint::Length(header_height),
+                Constraint::Length(1),
+                Constraint::Length(frame.rows),
+                Constraint::Length(1),
+                Constraint::Min(0),
             ]
         } else {
             vec![
-                Constraint::Length(header_height), // Dynamic Header
-                Constraint::Length(1),             // Divider 1
-                Constraint::Min(0),                // Terminal body
+                Constraint::Length(header_height),
+                Constraint::Length(1),
+                Constraint::Min(0),
             ]
         };
 
@@ -364,7 +315,6 @@ fn draw_terminal_state(
             .constraints(constraints)
             .split(f.area());
 
-        // 2. Real draw run
         let layout_res = layout_header(
             Some(f.buffer_mut()),
             chunks[0],
@@ -376,11 +326,9 @@ fn draw_terminal_state(
         );
         click_cells = layout_res.click_cells;
 
-        // 3. Divider widget
         let divider_line = "─".repeat(chunks[1].width as usize);
         f.render_widget(Paragraph::new(divider_line), chunks[1]);
 
-        // 4. Render terminal rows from grid cells
         let mut lines = Vec::with_capacity(frame.rows as usize);
         let cols = frame.cols as usize;
 
@@ -404,29 +352,28 @@ fn draw_terminal_state(
                     .text
                     .chars()
                     .next()
-                    .map(|ch| ch.width() == Some(2))
-                    .unwrap_or(false);
+                    .is_some_and(|ch| ch.width() == Some(2));
 
                 let mut style = Style::default()
                     .fg(Color::Rgb(cell.fg[0], cell.fg[1], cell.fg[2]))
                     .bg(Color::Rgb(cell.bg[0], cell.bg[1], cell.bg[2]));
 
-                if cell.flags & 1 != 0 {
+                if cell.flags & style_flags::BOLD != 0 {
                     style = style.add_modifier(Modifier::BOLD);
                 }
-                if cell.flags & 2 != 0 {
+                if cell.flags & style_flags::ITALIC != 0 {
                     style = style.add_modifier(Modifier::ITALIC);
                 }
-                if cell.flags & 4 != 0 {
+                if cell.flags & style_flags::UNDERLINE != 0 {
                     style = style.add_modifier(Modifier::UNDERLINED);
                 }
-                if cell.flags & 8 != 0 {
+                if cell.flags & style_flags::INVERSE != 0 {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
-                if cell.flags & 16 != 0 {
+                if cell.flags & style_flags::STRIKETHROUGH != 0 {
                     style = style.add_modifier(Modifier::CROSSED_OUT);
                 }
-                if cell.flags & 32 != 0 {
+                if cell.flags & style_flags::DIM != 0 {
                     style = style.add_modifier(Modifier::DIM);
                 }
 
@@ -441,7 +388,6 @@ fn draw_terminal_state(
         }
         f.render_widget(Paragraph::new(lines), chunks[2]);
 
-        // 4.5 Render log panel if visible
         if show_logs {
             let divider_line2 = "─".repeat(chunks[3].width as usize);
             f.render_widget(Paragraph::new(divider_line2), chunks[3]);
@@ -449,8 +395,7 @@ fn draw_terminal_state(
             let log_text = if let Ok(logs) = crate::telemetry::RECORDING_LOGS.lock() {
                 let max_lines = chunks[4].height as usize;
                 let start_idx = logs.len().saturating_sub(max_lines);
-                let lines_slice = &logs[start_idx..];
-                let joined = lines_slice.join("\n");
+                let joined = logs[start_idx..].join("\n");
                 use ansi_to_tui::IntoText;
                 joined
                     .into_text()
@@ -461,11 +406,11 @@ fn draw_terminal_state(
             f.render_widget(Paragraph::new(log_text), chunks[4]);
         }
 
-        // 5. Update hardware cursor coordinate
-        if let Some((ccol, crow)) = frame.cursor {
-            if ccol < frame.cols && crow < frame.rows {
-                f.set_cursor_position((ccol, crow + header_height + 1));
-            }
+        if let Some((ccol, crow)) = frame.cursor
+            && ccol < frame.cols
+            && crow < frame.rows
+        {
+            f.set_cursor_position((ccol, crow + header_height + 1));
         }
     })?;
 
@@ -473,17 +418,18 @@ fn draw_terminal_state(
 }
 
 fn perpendicular_distance(p: (u16, u16), line_start: (u16, u16), line_end: (u16, u16)) -> f32 {
-    let dx = line_end.0 as f32 - line_start.0 as f32;
-    let dy = line_end.1 as f32 - line_start.1 as f32;
+    let dx = f32::from(line_end.0) - f32::from(line_start.0);
+    let dy = f32::from(line_end.1) - f32::from(line_start.1);
     let len_sq = dx * dx + dy * dy;
     if len_sq < 0.01 {
-        let diff_x = p.0 as f32 - line_start.0 as f32;
-        let diff_y = p.1 as f32 - line_start.1 as f32;
+        let diff_x = f32::from(p.0) - f32::from(line_start.0);
+        let diff_y = f32::from(p.1) - f32::from(line_start.1);
         return (diff_x * diff_x + diff_y * diff_y).sqrt();
     }
-    let num = (dy * p.0 as f32 - dx * p.1 as f32 + line_end.0 as f32 * line_start.1 as f32
-        - line_end.1 as f32 * line_start.0 as f32)
-        .abs();
+    let num = (dy * f32::from(p.0) - dx * f32::from(p.1)
+        + f32::from(line_end.0) * f32::from(line_start.1)
+        - f32::from(line_end.1) * f32::from(line_start.0))
+    .abs();
     num / len_sq.sqrt()
 }
 
@@ -498,9 +444,8 @@ fn rdp_simplify(points: &[(u16, u16, Instant)], epsilon: f32) -> Vec<(u16, u16, 
     let line_start = (points[0].0, points[0].1);
     let line_end = (points[end].0, points[end].1);
 
-    for i in 1..end {
-        let p = (points[i].0, points[i].1);
-        let dist = perpendicular_distance(p, line_start, line_end);
+    for (i, pt) in points.iter().enumerate().take(end).skip(1) {
+        let dist = perpendicular_distance((pt.0, pt.1), line_start, line_end);
         if dist > dmax {
             index = i;
             dmax = dist;
@@ -518,150 +463,35 @@ fn rdp_simplify(points: &[(u16, u16, Instant)], epsilon: f32) -> Vec<(u16, u16, 
     }
 }
 
-fn find_best_easing(points: &[(u16, u16, Instant)]) -> StandardEasing {
-    if points.len() < 3 {
-        return StandardEasing::Linear;
-    }
-
-    let t0 = points.first().unwrap().2;
-    let tn = points.last().unwrap().2;
-    let total_duration = tn.duration_since(t0);
-    if total_duration.is_zero() {
-        return StandardEasing::Linear;
-    }
-
-    let p0 = (
-        points.first().unwrap().0 as f32,
-        points.first().unwrap().1 as f32,
-    );
-    let pn = (
-        points.last().unwrap().0 as f32,
-        points.last().unwrap().1 as f32,
-    );
-    let total_dist = ((pn.0 - p0.0).powi(2) + (pn.1 - p0.1).powi(2)).sqrt();
-    if total_dist < 0.001 {
-        return StandardEasing::Linear;
-    }
-
-    let candidates = [
-        StandardEasing::Linear,
-        StandardEasing::InSine,
-        StandardEasing::OutSine,
-        StandardEasing::InOutSine,
-        StandardEasing::InQuadradic,
-        StandardEasing::OutQuadradic,
-        StandardEasing::InOutQuadradic,
-        StandardEasing::InCubic,
-        StandardEasing::OutCubic,
-        StandardEasing::InOutCubic,
-        StandardEasing::InQuartic,
-        StandardEasing::OutQuartic,
-        StandardEasing::InOutQuartic,
-        StandardEasing::InQuintic,
-        StandardEasing::OutQuintic,
-        StandardEasing::InOutQuintic,
-        StandardEasing::InExponential,
-        StandardEasing::OutExponential,
-        StandardEasing::InOutExponential,
-        StandardEasing::InCircular,
-        StandardEasing::OutCircular,
-        StandardEasing::InOutCircular,
-        StandardEasing::InBack,
-        StandardEasing::OutBack,
-        StandardEasing::InOutBack,
-        StandardEasing::InElastic,
-        StandardEasing::OutElastic,
-        StandardEasing::InOutElastic,
-        StandardEasing::InBounce,
-        StandardEasing::OutBounce,
-        StandardEasing::InOutBounce,
-    ];
-
-    use easing_function::Easing;
-
-    let mut best_easing = StandardEasing::Linear;
-    let mut min_sse = f32::MAX;
-
-    for &easing in &candidates {
-        let mut sse = 0.0;
-        for &(x, y, time) in points {
-            let t = time.duration_since(t0).as_secs_f32() / total_duration.as_secs_f32();
-            let t = t.clamp(0.0, 1.0);
-
-            let dx = pn.0 - p0.0;
-            let dy = pn.1 - p0.1;
-            let px = x as f32 - p0.0;
-            let py = y as f32 - p0.1;
-            let u = if total_dist > 0.0 {
-                (px * dx + py * dy) / (total_dist * total_dist)
-            } else {
-                0.0
-            };
-            let u = u.clamp(0.0, 1.0);
-
-            let eased_t = easing.ease(t);
-            sse += (u - eased_t).powi(2);
-        }
-        if sse < min_sse {
-            min_sse = sse;
-            best_easing = easing;
-        }
-    }
-
-    best_easing
-}
-
-/// Accumulates a continuous sequence of mouse movements and flushes a single simplified
-/// MouseMove or MouseDrag event when collinearity is broken or a pause of >1s occurs.
+/// Accumulates continuous mouse motion/drag points and flushes a simplified
+/// `MouseMove` or `MouseDrag` event when paused >500ms or interrupted.
 struct MouseSegmentTracker {
     points: Vec<(u16, u16, Instant)>,
     is_drag: bool,
     mods: ModSet,
-    track_pixels: bool,
-    cell_width: u32,
-    cell_height: u32,
 }
 
 impl MouseSegmentTracker {
-    fn new(
-        is_drag: bool,
-        mods: ModSet,
-        track_pixels: bool,
-        cell_width: u32,
-        cell_height: u32,
-    ) -> Self {
+    fn new(is_drag: bool, mods: ModSet) -> Self {
         Self {
             points: Vec::new(),
             is_drag,
             mods,
-            track_pixels,
-            cell_width,
-            cell_height,
         }
     }
 
     fn add_point(&mut self, col: u16, row: u16, now: Instant) -> Option<Event> {
-        if self.points.is_empty() {
-            self.points.push((col, row, now));
-            return None;
+        if let Some(&last_point) = self.points.last() {
+            if now.duration_since(last_point.2) > Duration::from_millis(500) {
+                let ev = self.flush();
+                self.points.push((col, row, now));
+                return ev;
+            }
+            if last_point.0 == col && last_point.1 == row {
+                *self.points.last_mut().unwrap() = (col, row, now);
+                return None;
+            }
         }
-
-        let last_point = *self.points.last().unwrap();
-
-        // 1. If paused for more than 500ms, break to a new segment
-        if now.duration_since(last_point.2) > Duration::from_millis(500) {
-            let ev = self.flush();
-            self.points.push((col, row, now));
-            return ev;
-        }
-
-        // 2. Ignore duplicate points
-        if last_point.0 == col && last_point.1 == row {
-            self.points.pop();
-            self.points.push((col, row, now));
-            return None;
-        }
-
         self.points.push((col, row, now));
         None
     }
@@ -681,42 +511,22 @@ impl MouseSegmentTracker {
         let start = simplified.first().unwrap();
         let end = simplified.last().unwrap();
         let duration = end.2.duration_since(start.2);
-        let delay = if duration < Duration::from_millis(50) {
-            Duration::from_millis(50)
-        } else {
-            duration
-        };
-
-        let mut coords = Vec::with_capacity(simplified.len());
-        for p in &simplified {
-            let col = if self.track_pixels {
-                (p.0 as u32 / self.cell_width) as u16
-            } else {
-                p.0
-            };
-            let row = if self.track_pixels {
-                (p.1 as u32 / self.cell_height) as u16
-            } else {
-                p.1
-            };
-            coords.push((col, row));
-        }
-
-        let best_easing = find_best_easing(&self.points);
+        let delay = duration.max(Duration::from_millis(50));
+        let coords: Vec<(u16, u16)> = simplified.iter().map(|p| (p.0, p.1)).collect();
 
         let ev = if self.is_drag {
             Some(Event::MouseDrag {
                 coords,
                 mods: self.mods,
                 delay,
-                easing: Some(best_easing),
+                easing: None,
             })
         } else {
             Some(Event::MouseMove {
                 coords,
                 mods: self.mods,
                 delay,
-                easing: Some(best_easing),
+                easing: None,
             })
         };
 
@@ -725,77 +535,76 @@ impl MouseSegmentTracker {
     }
 }
 
-struct TerminalCapabilityGuard;
+/// Restores terminal modes, alternate screen, original `termios`, and buffered
+/// log output on drop (including early error returns and unwinds).
+struct TerminalCapabilityGuard {
+    tty: Option<(File, Termios)>,
+    pushed_kitty_flags: bool,
+}
+
+impl TerminalCapabilityGuard {
+    fn snapshot_before_raw_mode() -> Self {
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .ok()
+            .and_then(|file| {
+                let orig = termios::tcgetattr(&file).ok()?;
+                Some((file, orig))
+            });
+        Self {
+            tty,
+            pushed_kitty_flags: false,
+        }
+    }
+}
 
 impl Drop for TerminalCapabilityGuard {
     fn drop(&mut self) {
         use std::io::Write;
-        use termina::Terminal;
         use termina::escape::csi::{Csi, DecPrivateMode, DecPrivateModeCode, Keyboard, Mode};
 
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Keyboard(Keyboard::PopFlags(1))
-        );
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::BracketedPaste
-            )))
-        );
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::MouseTracking
-            )))
-        );
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::ButtonEventMouse
-            )))
-        );
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::AnyEventMouse
-            )))
-        );
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::SGRMouse
-            )))
-        );
-        let _ = write!(
-            std::io::stdout(),
-            "{}",
-            Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::ClearAndEnableAlternateScreen
-            )))
-        );
-        let _ = std::io::stdout().flush();
+        let write_reset_sequences = |w: &mut dyn Write, pushed_kitty: bool| {
+            if pushed_kitty {
+                let _ = write!(w, "{}", Csi::Keyboard(Keyboard::PopFlags(1)));
+            }
+            for code in [
+                DecPrivateModeCode::BracketedPaste,
+                DecPrivateModeCode::MouseTracking,
+                DecPrivateModeCode::ButtonEventMouse,
+                DecPrivateModeCode::AnyEventMouse,
+                DecPrivateModeCode::SGRMouse,
+                DecPrivateModeCode::ClearAndEnableAlternateScreen,
+            ] {
+                let _ = write!(
+                    w,
+                    "{}",
+                    Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(code)))
+                );
+            }
+            let _ = w.flush();
+        };
 
-        if let Ok(mut term) = termina::PlatformTerminal::new() {
-            let _ = term.enter_cooked_mode();
+        if let Some((ref mut tty_file, ref orig_termios)) = self.tty {
+            write_reset_sequences(tty_file, self.pushed_kitty_flags);
+            let _ = termios::tcsetattr(tty_file, SetArg::TCSANOW, orig_termios);
+        } else {
+            let mut stdout = std::io::stdout();
+            write_reset_sequences(&mut stdout, self.pushed_kitty_flags);
         }
+
         crate::telemetry::SUSPEND_LOGGING.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut logs) = crate::telemetry::RECORDING_LOGS.lock() {
             for log_line in logs.drain(..) {
-                eprintln!("{}", log_line);
+                eprintln!("{log_line}");
             }
         }
     }
 }
 
-/// Interactive PTY multiplexer that records keystrokes to a `.tape` file and encodes raw frames
-/// in real-time to a background GIF compiler.
+/// Interactive PTY multiplexer that records inputs to a `.tape` file and streams
+/// captured frames to a background GIF/SVG/JSON renderer.
 pub fn record(
     tape_path: PathBuf,
     shell: Option<String>,
@@ -805,187 +614,109 @@ pub fn record(
     output_override: Option<PathBuf>,
     fps: u64,
 ) -> Result<()> {
-    // 1. Resolve geometry
+    use std::io::Write;
     use termina::Terminal as TerminaTerminalTrait;
+    use termina::escape::csi::{
+        Csi, DecPrivateMode, DecPrivateModeCode, Keyboard, KittyKeyboardFlags, Mode,
+    };
+
     let mut host_terminal =
         termina::PlatformTerminal::new().context("creating PlatformTerminal")?;
     let ws = host_terminal
         .get_dimensions()
         .context("getting host terminal size")?;
-    let actual_host_cols = ws.cols;
-    let actual_host_rows = ws.rows;
 
-    let mut cols = override_cols.unwrap_or(actual_host_cols);
-    let mut rows = override_rows.unwrap_or(actual_host_rows.saturating_sub(2));
-
-    if rows == 0 {
-        bail!("terminal height is too small for EVP recording");
+    let cols = override_cols.unwrap_or(ws.cols);
+    let rows = override_rows.unwrap_or(ws.rows.saturating_sub(2));
+    if cols == 0 || rows == 0 {
+        bail!("terminal dimensions are too small for EVP recording");
     }
 
-    // Configure raw mode and terminal capabilities
+    // Snapshot original cooked termios BEFORE entering raw mode so `Drop`
+    // restores the genuine pre-recording terminal state on any error path.
+    let mut guard = TerminalCapabilityGuard::snapshot_before_raw_mode();
+    crate::telemetry::SUSPEND_LOGGING.store(true, std::sync::atomic::Ordering::SeqCst);
     host_terminal
         .enter_raw_mode()
         .context("entering raw mode")?;
-    crate::telemetry::SUSPEND_LOGGING.store(true, std::sync::atomic::Ordering::SeqCst);
-    use std::io::Write;
-    use termina::escape::csi::{
-        Csi, DecPrivateMode, DecPrivateModeCode, Keyboard, KittyKeyboardFlags, Mode,
-    };
 
-    // Query if SGRPixelsMouse is supported (DEC private mode 1016)
-    let supports_sgr_pixels = false;
-    // if write!(
-    //     host_terminal,
-    //     "{}",
-    //     Csi::Mode(Mode::QueryDecPrivateMode(DecPrivateMode::Code(
-    //         DecPrivateModeCode::SGRPixelsMouse
-    //     )))
-    // )
-    // .is_ok()
-    //     && host_terminal.flush().is_ok()
-    // {
-    //     // Wait up to 300ms for a response
-    //     if let Ok(true) = host_terminal.poll(
-    //         |event| {
-    //             matches!(
-    //                 event,
-    //                 termina::Event::Csi(Csi::Mode(Mode::ReportDecPrivateMode {
-    //                     mode: DecPrivateMode::Code(DecPrivateModeCode::SGRPixelsMouse),
-    //                     ..
-    //                 }))
-    //             )
-    //         },
-    //         Some(Duration::from_millis(300)),
-    //     ) {
-    //         if let Ok(termina::Event::Csi(Csi::Mode(Mode::ReportDecPrivateMode {
-    //             setting, ..
-    //         }))) = host_terminal.read(|_| true)
-    //         {
-    //             if setting != DecModeSetting::NotRecognized {
-    //                 supports_sgr_pixels = true;
-    //             }
-    //         }
-    //     }
-    // }
-
-    write!(
-        host_terminal,
-        "{}",
-        Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-            DecPrivateModeCode::ClearAndEnableAlternateScreen
-        )))
-    )?;
-    write!(
-        host_terminal,
-        "{}",
-        Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-            DecPrivateModeCode::MouseTracking
-        )))
-    )?;
-    write!(
-        host_terminal,
-        "{}",
-        Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-            DecPrivateModeCode::ButtonEventMouse
-        )))
-    )?;
-    write!(
-        host_terminal,
-        "{}",
-        Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-            DecPrivateModeCode::AnyEventMouse
-        )))
-    )?;
-
-    if supports_sgr_pixels {
+    for code in [
+        DecPrivateModeCode::ClearAndEnableAlternateScreen,
+        DecPrivateModeCode::MouseTracking,
+        DecPrivateModeCode::ButtonEventMouse,
+        DecPrivateModeCode::AnyEventMouse,
+        DecPrivateModeCode::SGRMouse,
+        DecPrivateModeCode::BracketedPaste,
+    ] {
         write!(
             host_terminal,
             "{}",
-            Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::SGRPixelsMouse
-            )))
-        )?;
-    } else {
-        write!(
-            host_terminal,
-            "{}",
-            Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-                DecPrivateModeCode::SGRMouse
-            )))
+            Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(code)))
         )?;
     }
-    write!(
-        host_terminal,
-        "{}",
-        Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-            DecPrivateModeCode::BracketedPaste
-        )))
-    )?;
 
+    // Disambiguate escape codes and alternate keys without requesting
+    // standalone modifier key-events (`REPORT_ALL_KEYS_AS_ESCAPE_CODES`),
+    // avoiding spurious `Shift`/`Ctrl` commands in recorded `.tape` scripts.
     let flags = KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES
-        | KittyKeyboardFlags::REPORT_EVENT_TYPES
-        | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS
-        | KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+        | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
     write!(
         host_terminal,
         "{}",
         Csi::Keyboard(Keyboard::PushFlags(flags))
     )?;
     host_terminal.flush()?;
+    guard.pushed_kitty_flags = true;
 
-    let _guard = TerminalCapabilityGuard;
-
-    let mut settings = Settings::default();
-    settings.cols = Some(cols);
-    settings.rows = Some(rows);
-    settings.framerate = fps as u32;
-    if let Some(sh) = &shell {
-        settings.shell = Some(sh.clone());
-    }
-    if let Some(t_name) = &theme_name {
-        if let Ok(theme) = Theme::from_spec(t_name) {
-            settings.theme = theme;
-        }
+    let fps_clamped = fps.max(1);
+    let mut settings = Settings {
+        cols: Some(cols),
+        rows: Some(rows),
+        framerate: fps_clamped.min(u64::from(u32::MAX)) as u32,
+        shell: shell.clone(),
+        ..Settings::default()
+    };
+    if let Some(ref t_name) = theme_name
+        && let Ok(theme) = Theme::from_spec(t_name)
+    {
+        settings.theme = theme;
     }
 
     let cfg = derive_options(&settings);
     let pty_size = PtySize {
         cols,
         rows,
-        px_w: cols * cfg.cell_width_px as u16,
-        px_h: rows * cfg.cell_height_px as u16,
+        px_w: u32::from(cols)
+            .saturating_mul(cfg.cell_width_px)
+            .min(u32::from(u16::MAX)) as u16,
+        px_h: u32::from(rows)
+            .saturating_mul(cfg.cell_height_px)
+            .min(u32::from(u16::MAX)) as u16,
     };
 
-    // 2. Spawn PTY and child process shell
     info!(cols, rows, ?shell, "starting interactive recording");
     let (pty, mut child) = Pty::spawn(shell.as_deref(), &[], pty_size, false)
         .context("spawning PTY for record session")?;
 
-    // 3. Initialize libghostty VT
-    let mut terminal = Terminal::new(cols, rows)?;
-    terminal.set_scrollback_max_lines(1000)?;
-    terminal.resize(cols, rows, cfg.cell_width_px, cfg.cell_height_px)?;
-    terminal
-        .register_effects(crate::runner::TerminalEffectHandler::new(pty.try_clone()?))?
-        .with_on_pty_write()?
-        .with_on_title_changed()?;
-
-    let mut osc_22_parser = crate::runner::Osc22Parser::new();
-    let mut state_tracker = crate::runner::TerminalStateTracker::new();
-    state_tracker.update_and_log(&terminal);
-
-    apply_theme(&mut terminal, &settings.theme)?;
+    let (mut terminal, mut state_tracker) = init_terminal(
+        cols,
+        rows,
+        cfg.cell_width_px,
+        cfg.cell_height_px,
+        pty.try_clone()?,
+        &settings.theme,
+    )?;
 
     let mut translator = KeyTranslator::new()?;
+    let mut mouse_translator = MouseTranslator::new()?;
 
-    // 4. Initialize background GIF/SVG/JSON renderer
     let out_path = output_override.unwrap_or_else(|| tape_path.with_extension("gif"));
     let render_opts = RenderOptions {
         font_path: settings.font_family.clone(),
         font_size: settings.font_size,
         line_height: settings.line_height,
         letter_spacing: settings.letter_spacing,
-        frame_style: cfg.frame_style.clone(),
+        frame_style: cfg.frame_style,
         no_system_fonts: false,
         theme: settings.theme.clone(),
         window_bar_title: settings.window_bar_title.clone(),
@@ -998,58 +729,62 @@ pub fn record(
         .context("spawning background renderer")?;
     let renderer_tx = renderer_handle.tx.clone();
 
-    // 5. Setup channels and multi-threaded event polling
     let reader = host_terminal.event_reader();
-    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::bounded(1024);
     std::thread::spawn(move || {
-        loop {
-            match reader.read(|_| true) {
-                Ok(event) => {
-                    if event_tx.send(event).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(event) = reader.read(|_| true) {
+            if event_tx.send(event).is_err() {
+                break;
             }
         }
     });
 
     let pty_read_clone = pty.try_clone().context("cloning pty for read thread")?;
-    let (pty_tx, pty_rx) = crossbeam_channel::unbounded();
+    let (pty_tx, pty_rx) = crossbeam_channel::bounded(1024);
     std::thread::spawn(move || {
+        use nix::errno::Errno;
         use nix::poll::{PollFd, PollFlags};
-        let mut poll_fds = [PollFd::new(pty_read_clone.as_fd(), PollFlags::POLLIN)];
         let mut buf = [0u8; 8192];
         loop {
+            let mut poll_fds = [PollFd::new(
+                pty_read_clone.as_fd(),
+                PollFlags::POLLIN | PollFlags::POLLHUP,
+            )];
             match nix::poll::poll(&mut poll_fds, Option::<u16>::None) {
                 Ok(0) => continue,
-                Ok(_) => match nix::unistd::read(&pty_read_clone.as_fd(), &mut buf) {
-                    Ok(0) => {
-                        let _ = pty_tx.send(vec![]);
-                        break;
-                    }
-                    Ok(n) => {
-                        if pty_tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
-                    Err(_) => {
-                        let _ = pty_tx.send(vec![]);
-                        break;
-                    }
-                },
+                Err(Errno::EINTR) => continue,
                 Err(_) => {
                     let _ = pty_tx.send(vec![]);
                     break;
+                }
+                Ok(_) => {
+                    let saw_hup = poll_fds[0]
+                        .revents()
+                        .is_some_and(|r| r.contains(PollFlags::POLLHUP));
+                    match nix::unistd::read(pty_read_clone.as_fd(), &mut buf) {
+                        Ok(0) => {
+                            let _ = pty_tx.send(vec![]);
+                            break;
+                        }
+                        Ok(n) => {
+                            if pty_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(Errno::EINTR) => continue,
+                        Err(Errno::EAGAIN) if !saw_hup => continue,
+                        Err(_) => {
+                            let _ = pty_tx.send(vec![]);
+                            break;
+                        }
+                    }
                 }
             }
         }
     });
 
-    let ticker = crossbeam_channel::tick(Duration::from_millis(1000 / settings.framerate as u64));
+    let ticker = crossbeam_channel::tick(Duration::from_secs_f64(1.0 / fps_clamped as f64));
 
-    // 7. Interactive Loop
     let mut recorded_events = Vec::new();
     let start_time = Instant::now();
     let mut last_event_time = start_time;
@@ -1059,14 +794,13 @@ pub fn record(
     {
         let backend = TerminaBackend::new(host_terminal);
         let mut ratatui_term = RatatuiTerminal::new(backend)?;
-        // Render an empty frame to synchronize ratatui buffer state without deadlocking on get_cursor_position
         ratatui_term.draw(|_| {})?;
 
-        // Mouse tracking variables
         let out_filename = out_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("output.gif");
+        let cursor_accent = settings.theme.cursor_accent_rgb().ok().flatten();
         let mut current_mouse_col = 0u16;
         let mut current_mouse_row = 0u16;
         let mut is_dragging = false;
@@ -1077,6 +811,8 @@ pub fn record(
         let mut host_mouse_pos: Option<(u16, u16)> = None;
         let mut click_here_cells: Vec<(u16, u16)> = Vec::new();
         let mut header_height = 1u16;
+        let mut last_rendered_frame: Option<RawFrame> = None;
+        let mut cached_out_size = 0u64;
 
         let mut render_state = RenderState::new()?;
         let mut row_it = RowIterator::new()?;
@@ -1090,14 +826,8 @@ pub fn record(
                     match res {
                         Ok(data) => {
                             if data.is_empty() {
-                                break; // EOF
+                                break;
                             }
-                            for &b in &data {
-                                osc_22_parser.feed(b, |shape| {
-                                    info!("Program changed mouse pointer shape to: {:?}", shape);
-                                });
-                            }
-                            // Feed output to libghostty VT parser
                             terminal.vt_write(&data);
                             state_tracker.update_and_log(&terminal);
                         }
@@ -1105,362 +835,266 @@ pub fn record(
                     }
                 }
                 recv(event_rx) -> res => {
-                    match res {
-                        Ok(event) => {
-                            match event {
-                                termina::Event::Key(key_event) => {
-                                    // Interrupt and flush active mouse movement
-                                    if let Some(mut tracker) = active_tracker.take() {
-                                        if let Some(ev) = tracker.flush() {
-                                            recorded_events.push(ev);
-                                        }
-                                    }
+                    let Ok(event) = res else { break };
+                    match event {
+                        termina::Event::Key(key_event) => {
+                            if key_event.kind == termina::event::KeyEventKind::Release {
+                                continue;
+                            }
+                            let Some((named_key, mods)) = map_termina_key(key_event) else {
+                                continue;
+                            };
+                            if is_bare_modifier(named_key) {
+                                continue;
+                            }
 
-                                    let Some((named_key, mods)) = map_termina_key(key_event) else {
-                                        continue;
-                                    };
-                                    let key_spec = KeySpec { key: named_key, mods };
-                                    let action = if key_event.kind == termina::event::KeyEventKind::Release {
-                                        KeyAction::Release
-                                    } else {
-                                        KeyAction::Press
-                                    };
+                            if let Some(mut tracker) = active_tracker.take()
+                                && let Some(ev) = tracker.flush()
+                            {
+                                recorded_events.push(ev);
+                            }
 
-                                    let now = Instant::now();
+                            let key_spec = KeySpec { key: named_key, mods };
+                            let now = Instant::now();
+                            let idle_duration = now.duration_since(last_event_time);
 
-                                    if action == KeyAction::Press {
-                                        let idle_duration = now.duration_since(last_event_time);
+                            if idle_duration > Duration::from_secs(1) || !is_simple_char(named_key, mods) {
+                                flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
+                            }
 
-                                        // Flush buffer on significant idle or special keys
-                                        if idle_duration > Duration::from_secs(1) || !is_simple_char(named_key, mods) {
-                                            flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
-                                        }
+                            let current_idle = now.duration_since(last_event_time);
+                            if current_idle > Duration::from_millis(50) && char_buffer.is_empty() {
+                                recorded_events.push(Event::Sleep(current_idle));
+                                last_event_time = now;
+                            }
 
-                                        // Output sleep if we flushed/idle
-                                        let current_idle = now.duration_since(last_event_time);
-                                        if current_idle > Duration::from_millis(50) && char_buffer.is_empty() {
-                                            recorded_events.push(Event::Sleep(current_idle));
-                                            last_event_time = now;
-                                        }
-
-                                        if is_simple_char(named_key, mods) {
-                                            if let NamedKey::Char(c) = named_key {
-                                                char_buffer.push(c);
-                                            }
-                                        } else {
-                                            recorded_events.push(Event::Key {
-                                                key: key_spec.clone(),
-                                                action: KeyAction::Press,
-                                                count: 1,
-                                                delay: Duration::from_millis(50),
-                                            });
-                                            last_event_time = now;
-                                        }
-                                    }
-
-                                    if let Ok(bytes) = translator.encode(&key_spec, action, &terminal) {
-                                        pty.write(bytes);
-                                    }
+                            if is_simple_char(named_key, mods) {
+                                if let NamedKey::Char(c) = named_key {
+                                    char_buffer.push(c);
                                 }
-                                termina::Event::Mouse(mouse_event) => {
-                                    let col = if supports_sgr_pixels {
-                                        (mouse_event.column as u32 / cfg.cell_width_px) as u16
-                                    } else {
-                                        mouse_event.column
-                                    };
-                                    let row = if supports_sgr_pixels {
-                                        (mouse_event.row as u32 / cfg.cell_height_px) as u16
-                                    } else {
-                                        mouse_event.row
-                                    };
+                            } else {
+                                recorded_events.push(Event::Key {
+                                    key: key_spec.clone(),
+                                    action: KeyAction::Press,
+                                    count: 1,
+                                    delay: Duration::from_millis(50),
+                                });
+                                last_event_time = now;
+                            }
 
-                                    host_mouse_pos = Some((col, row));
+                            if let Ok(bytes) = translator.encode(&key_spec, KeyAction::Press, &terminal) {
+                                pty.write(bytes);
+                            }
+                        }
+                        termina::Event::Mouse(mouse_event) => {
+                            let col = mouse_event.column;
+                            let row = mouse_event.row;
+                            host_mouse_pos = Some((col, row));
 
-                                    let is_click_here = click_here_cells.contains(&(col, row));
+                            let is_click_here = click_here_cells.contains(&(col, row));
+                            if is_click_here
+                                && matches!(
+                                    mouse_event.kind,
+                                    termina::event::MouseEventKind::Down(termina::event::MouseButton::Left)
+                                )
+                            {
+                                child.kill_and_reap();
+                                break;
+                            }
 
-                                    if is_click_here {
-                                        if let termina::event::MouseEventKind::Down(termina::event::MouseButton::Left) = mouse_event.kind {
-                                            if let crate::pty::Child::Active(pid) = child {
-                                                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP);
-                                                std::thread::sleep(std::time::Duration::from_millis(100));
-                                                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-                                                let _ = nix::sys::wait::waitpid(pid, None);
-                                                child = crate::pty::Child::Reaped;
-                                            }
-                                            break;
-                                        }
-
-                                        // Redraw to update hover style instantly
-                                        let elapsed = start_time.elapsed();
-                                        if let Ok((mut frame, _)) = capture(
-                                            &mut render_state,
-                                            &mut row_it,
-                                            &mut cell_it,
-                                            &mut terminal,
-                                            elapsed,
-                                            cols,
-                                            rows,
-                                            true,
-                                            &mut last_cursor_moved_at,
-                                            &mut prev_cursor_pos,
-                                            None,
-                                        ) {
-                                            frame.mouse_cursor = current_mouse_pos;
-                                            let out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                                            if let Ok((height, cells)) = draw_terminal_state(&mut ratatui_term, &frame, elapsed, host_mouse_pos, out_filename, out_size) {
-                                                header_height = height;
-                                                click_here_cells = cells;
-                                            }
-                                        }
-                                        continue;
-                                    }
-
-                                    // If we moved off "click here" to another part of the header/divider, redraw to clear hover
-                                    if row < header_height + 1 {
-                                        let elapsed = start_time.elapsed();
-                                        if let Ok((mut frame, _)) = capture(
-                                            &mut render_state,
-                                            &mut row_it,
-                                            &mut cell_it,
-                                            &mut terminal,
-                                            elapsed,
-                                            cols,
-                                            rows,
-                                            true,
-                                            &mut last_cursor_moved_at,
-                                            &mut prev_cursor_pos,
-                                            None,
-                                        ) {
-                                            frame.mouse_cursor = current_mouse_pos;
-                                            let out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                                            if let Ok((height, cells)) = draw_terminal_state(&mut ratatui_term, &frame, elapsed, host_mouse_pos, out_filename, out_size) {
-                                                header_height = height;
-                                                click_here_cells = cells;
-                                            }
-                                        }
-                                        continue;
-                                    }
-
-                                    if let Some((action, button)) = map_termina_mouse(mouse_event.kind) {
-                                            // Translate row coordinate: subtract header rows and divider row
-                                            let pty_row = row.saturating_sub(header_height + 1);
-
-                                            if col >= cols || pty_row >= rows {
-                                                continue;
-                                            }
-
-                                            let now = Instant::now();
-                                            last_mouse_move_time = now;
-                                            flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
-
-                                            // Update local dragging flag
-                                            match action {
-                                                MouseAction::Press => {
-                                                    if button == Some(MouseButton::Left) {
-                                                        is_dragging = true;
-                                                    }
-                                                }
-                                                MouseAction::Release => {
-                                                    if button == Some(MouseButton::Left) {
-                                                        is_dragging = false;
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
-
-                                            // Update pointer coordinates for live rendering
-                                            let mouse_state = if is_dragging {
-                                                MouseState::Dragging
-                                            } else if action == MouseAction::Press {
-                                                MouseState::Clicking
-                                            } else {
-                                                MouseState::Moving
-                                            };
-
-                                            let cell_x = if supports_sgr_pixels {
-                                                mouse_event.column as f32 / cfg.cell_width_px as f32
-                                            } else {
-                                                col as f32
-                                            };
-                                            let cell_y = if supports_sgr_pixels {
-                                                (mouse_event.row as f32 / cfg.cell_height_px as f32) - (header_height + 1) as f32
-                                            } else {
-                                                pty_row as f32
-                                            };
-                                            current_mouse_pos = Some((cell_x, cell_y, mouse_state));
-
-                                            // 1. If it's movement (Motion / Drag), feed to segment tracker
-                                            let is_drag = action == MouseAction::Motion && is_dragging;
-                                            let is_move = action == MouseAction::Motion && !is_dragging;
-
-                                            if is_drag || is_move {
-                                                let mut start_new = false;
-                                                if let Some(ref tracker) = active_tracker {
-                                                    if tracker.is_drag != is_drag {
-                                                        if let Some(ev) = active_tracker.as_mut().unwrap().flush() {
-                                                            recorded_events.push(ev);
-                                                        }
-                                                        start_new = true;
-                                                    }
-                                                } else {
-                                                    start_new = true;
-                                                }
-
-                                                if start_new {
-                                                    let tracker_mods = map_termina_mods(mouse_event.modifiers);
-                                                    let mut tracker = MouseSegmentTracker::new(is_drag, tracker_mods, supports_sgr_pixels, cfg.cell_width_px, cfg.cell_height_px);
-                                                    // Initialize segment starting point at the previous mouse coords
-                                                    tracker.points.push((current_mouse_col, current_mouse_row, last_event_time));
-                                                    active_tracker = Some(tracker);
-                                                }
-
-                                                let tracker_x = if supports_sgr_pixels { mouse_event.column } else { col };
-                                                let tracker_y = if supports_sgr_pixels { mouse_event.row } else { pty_row };
-
-                                                if let Some(ref mut tracker) = active_tracker {
-                                                    if let Some(ev) = tracker.add_point(tracker_x, tracker_y, now) {
-                                                        recorded_events.push(ev);
-                                                    }
-                                                }
-                                                current_mouse_col = tracker_x;
-                                                current_mouse_row = tracker_y;
-                                                last_event_time = now;
-                                            } else {
-                                                // 2. Otherwise (Press / Release / Scroll), flush movement segment first
-                                                if let Some(mut tracker) = active_tracker.take() {
-                                                    if let Some(ev) = tracker.flush() {
-                                                        recorded_events.push(ev);
-                                                    }
-                                                }
-
-                                                let current_idle = now.duration_since(last_event_time);
-                                                if current_idle > Duration::from_millis(50) {
-                                                    recorded_events.push(Event::Sleep(current_idle));
-                                                }
-
-                                                let ev_mods = map_termina_mods(mouse_event.modifiers);
-
-                                                // Process instantaneous mouse event
-                                                match action {
-                                                    MouseAction::Press => {
-                                                        if button == Some(MouseButton::Left) {
-                                                            drag_start_col = col;
-                                                            drag_start_row = pty_row;
-                                                        }
-                                                    }
-                                                    MouseAction::Release => {
-                                                        if button == Some(MouseButton::Left) {
-                                                            if col == drag_start_col && pty_row == drag_start_row {
-                                                                recorded_events.push(Event::Click {
-                                                                    col,
-                                                                    row: pty_row,
-                                                                    mods: ev_mods,
-                                                                    delay: Duration::from_millis(50),
-                                                                });
-                                                            } else {
-                                                                recorded_events.push(Event::MouseDrag {
-                                                                    coords: vec![(drag_start_col, drag_start_row), (col, pty_row)],
-                                                                    mods: ev_mods,
-                                                                    delay: Duration::from_millis(50),
-                                                                    easing: Some(StandardEasing::InOutElastic),
-                                                                });
-                                                            }
-                                                        } else if button == Some(MouseButton::Right) {
-                                                            recorded_events.push(Event::RightClick {
-                                                                col,
-                                                                row: pty_row,
-                                                                mods: ev_mods,
-                                                                delay: Duration::from_millis(50),
-                                                            });
-                                                        } else if button == Some(MouseButton::WheelUp) {
-                                                            recorded_events.push(Event::MouseScroll {
-                                                                col,
-                                                                row: pty_row,
-                                                                direction: crate::script::ScrollDirection::Up,
-                                                                mods: ev_mods,
-                                                                delay: Duration::from_millis(50),
-                                                            });
-                                                        } else if button == Some(MouseButton::WheelDown) {
-                                                            recorded_events.push(Event::MouseScroll {
-                                                                col,
-                                                                row: pty_row,
-                                                                direction: crate::script::ScrollDirection::Down,
-                                                                mods: ev_mods,
-                                                                delay: Duration::from_millis(50),
-                                                            });
-                                                        }
-                                                        current_mouse_col = if supports_sgr_pixels { mouse_event.column } else { col };
-                                                        current_mouse_row = if supports_sgr_pixels { mouse_event.row } else { pty_row };
-                                                    }
-                                                    _ => {}
-                                                }
-                                                last_event_time = now;
-                                            }
-
-                                            let pixel_coords = if supports_sgr_pixels {
-                                                let y_offset_px = (header_height + 1) as u32 * cfg.cell_height_px;
-                                                Some((
-                                                    mouse_event.column,
-                                                    mouse_event.row.saturating_sub(y_offset_px as u16),
-                                                ))
-                                            } else {
-                                                None
-                                            };
-
-                                            // Encode and transmit mouse coordinates to the PTY
-                                            if let Ok(bytes) = encode_mouse_event(
-                                                action,
-                                                button,
-                                                col,
-                                                pty_row,
-                                                pixel_coords,
-                                                &terminal,
-                                                cfg.cell_width_px,
-                                                cfg.cell_height_px,
-                                                cols,
-                                                rows,
-                                            ) {
-                                                pty.write(&bytes);
-                                            }
-                                    }
+                            // Redraw header immediately when hovering over the header/divider bar.
+                            if is_click_here || row < header_height + 1 {
+                                if let Some(ref frame) = last_rendered_frame
+                                    && let Ok((height, cells)) = draw_terminal_state(
+                                        &mut ratatui_term,
+                                        frame,
+                                        start_time.elapsed(),
+                                        host_mouse_pos,
+                                        out_filename,
+                                        cached_out_size,
+                                    )
+                                {
+                                    header_height = height;
+                                    click_here_cells = cells;
                                 }
-                                termina::Event::Paste(text) => {
-                                    flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
-                                    let now = Instant::now();
-                                    let idle_duration = now.duration_since(last_event_time);
-                                    if idle_duration > Duration::from_millis(50) {
-                                        recorded_events.push(Event::Sleep(idle_duration));
-                                    }
-                                    recorded_events.push(Event::Type {
-                                        text: text.clone(),
-                                        delay: Duration::from_millis(50),
-                                    });
-                                    last_event_time = now;
-                                    pty.write(text.as_bytes());
+                                continue;
+                            }
+
+                            let Some((action, button)) = map_termina_mouse(mouse_event.kind) else {
+                                continue;
+                            };
+                            let pty_row = row.saturating_sub(header_height + 1);
+                            if col >= cols || pty_row >= rows {
+                                continue;
+                            }
+
+                            let now = Instant::now();
+                            last_mouse_move_time = now;
+                            flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
+
+                            match action {
+                                MouseAction::Press if button == Some(MouseButton::Left) => {
+                                    is_dragging = true;
                                 }
-                                termina::Event::WindowResized(ws) => {
-                                    let new_host_cols = ws.cols;
-                                    let new_host_rows = ws.rows;
-                                    let new_cols = new_host_cols;
-                                    let new_rows = new_host_rows.saturating_sub(2);
-                                    if new_rows > 0 {
-                                        cols = new_cols;
-                                        rows = new_rows;
-                                        let _ = terminal.resize(new_cols, new_rows, cfg.cell_width_px, cfg.cell_height_px);
-                                        let pty_size = PtySize {
-                                            cols: new_cols,
-                                            rows: new_rows,
-                                            px_w: new_cols * cfg.cell_width_px as u16,
-                                            px_h: new_rows * cfg.cell_height_px as u16,
-                                        };
-                                        pty.resize(pty_size);
-                                        let _ = ratatui_term.resize(ratatui::prelude::Rect::new(0, 0, new_host_cols, new_host_rows));
-                                    }
+                                MouseAction::Release if button == Some(MouseButton::Left) => {
+                                    is_dragging = false;
                                 }
                                 _ => {}
                             }
+
+                            let mouse_state = if is_dragging {
+                                MouseState::Dragging
+                            } else if action == MouseAction::Press {
+                                MouseState::Clicking
+                            } else {
+                                MouseState::Moving
+                            };
+                            current_mouse_pos = Some((f32::from(col), f32::from(pty_row), mouse_state));
+
+                            let is_drag = action == MouseAction::Motion && is_dragging;
+                            let is_move = action == MouseAction::Motion && !is_dragging;
+                            let ev_mods = map_termina_mods(mouse_event.modifiers);
+
+                            if is_drag || is_move {
+                                let start_new = match active_tracker {
+                                    Some(ref mut tracker) if tracker.is_drag != is_drag => {
+                                        if let Some(ev) = tracker.flush() {
+                                            recorded_events.push(ev);
+                                        }
+                                        true
+                                    }
+                                    None => true,
+                                    Some(_) => false,
+                                };
+
+                                if start_new {
+                                    let mut tracker = MouseSegmentTracker::new(is_drag, ev_mods);
+                                    tracker.points.push((current_mouse_col, current_mouse_row, last_event_time));
+                                    active_tracker = Some(tracker);
+                                }
+
+                                if let Some(ref mut tracker) = active_tracker
+                                    && let Some(ev) = tracker.add_point(col, pty_row, now)
+                                {
+                                    recorded_events.push(ev);
+                                }
+                                current_mouse_col = col;
+                                current_mouse_row = pty_row;
+                                last_event_time = now;
+                            } else {
+                                let mut flushed_drag = false;
+                                if let Some(mut tracker) = active_tracker.take() {
+                                    let was_drag = tracker.is_drag;
+                                    if let Some(ev) = tracker.flush() {
+                                        flushed_drag = was_drag;
+                                        recorded_events.push(ev);
+                                    }
+                                }
+
+                                let current_idle = now.duration_since(last_event_time);
+                                if current_idle > Duration::from_millis(50) {
+                                    recorded_events.push(Event::Sleep(current_idle));
+                                }
+
+                                match action {
+                                    MouseAction::Press => {
+                                        if button == Some(MouseButton::Left) {
+                                            drag_start_col = col;
+                                            drag_start_row = pty_row;
+                                        } else if button == Some(MouseButton::WheelUp) {
+                                            recorded_events.push(Event::MouseScroll {
+                                                col,
+                                                row: pty_row,
+                                                direction: ScrollDirection::Up,
+                                                mods: ev_mods,
+                                                delay: Duration::from_millis(50),
+                                            });
+                                        } else if button == Some(MouseButton::WheelDown) {
+                                            recorded_events.push(Event::MouseScroll {
+                                                col,
+                                                row: pty_row,
+                                                direction: ScrollDirection::Down,
+                                                mods: ev_mods,
+                                                delay: Duration::from_millis(50),
+                                            });
+                                        }
+                                        current_mouse_col = col;
+                                        current_mouse_row = pty_row;
+                                    }
+                                    MouseAction::Release => {
+                                        if button == Some(MouseButton::Left) {
+                                            if col == drag_start_col && pty_row == drag_start_row {
+                                                recorded_events.push(Event::Click {
+                                                    col,
+                                                    row: pty_row,
+                                                    mods: ev_mods,
+                                                    delay: Duration::from_millis(50),
+                                                });
+                                            } else if !flushed_drag {
+                                                recorded_events.push(Event::MouseDrag {
+                                                    coords: vec![(drag_start_col, drag_start_row), (col, pty_row)],
+                                                    mods: ev_mods,
+                                                    delay: Duration::from_millis(50),
+                                                    easing: None,
+                                                });
+                                            }
+                                        } else if button == Some(MouseButton::Right) {
+                                            recorded_events.push(Event::RightClick {
+                                                col,
+                                                row: pty_row,
+                                                mods: ev_mods,
+                                                delay: Duration::from_millis(50),
+                                            });
+                                        }
+                                        current_mouse_col = col;
+                                        current_mouse_row = pty_row;
+                                    }
+                                    MouseAction::Motion => {}
+                                }
+                                last_event_time = now;
+                            }
+
+                            if let Ok(bytes) = mouse_translator.encode(
+                                MouseEncodeRequest {
+                                    action,
+                                    button,
+                                    col,
+                                    row: pty_row,
+                                    pixel_coords: None,
+                                    mods: ev_mods,
+                                    cols,
+                                    rows,
+                                    cell_width_px: cfg.cell_width_px,
+                                    cell_height_px: cfg.cell_height_px,
+                                },
+                                &terminal,
+                            ) && !bytes.is_empty()
+                            {
+                                pty.write(bytes);
+                            }
                         }
-                        Err(_) => break,
+                        termina::Event::Paste(text) => {
+                            flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
+                            let now = Instant::now();
+                            let idle_duration = now.duration_since(last_event_time);
+                            if idle_duration > Duration::from_millis(50) {
+                                recorded_events.push(Event::Sleep(idle_duration));
+                            }
+                            recorded_events.push(Event::Type {
+                                text: text.clone(),
+                                delay: Duration::from_millis(50),
+                            });
+                            last_event_time = now;
+                            let payload = encode_paste_bytes(&text, &terminal);
+                            pty.write(&payload);
+                        }
+                        termina::Event::WindowResized(ws) => {
+                            // Resize only the host Ratatui viewport; keep the recorded
+                            // guest PTY & libghostty dimensions locked so fixed-dimension
+                            // GIF/SVG/JSON output streams remain valid.
+                            let _ = ratatui_term.resize(ratatui::prelude::Rect::new(0, 0, ws.cols, ws.rows));
+                        }
+                        _ => {}
                     }
                 }
                 recv(ticker) -> _ => {
@@ -1476,31 +1110,36 @@ pub fn record(
                             elapsed,
                             cols,
                             rows,
-                            true,
+                            settings.cursor_blink,
                             &mut last_cursor_moved_at,
                             &mut prev_cursor_pos,
-                            None,
+                            cursor_accent,
                         )
                     };
                     if let Ok((mut frame, _)) = capture_res {
                         if Instant::now().duration_since(last_mouse_move_time) > Duration::from_secs(3) {
                             current_mouse_pos = None;
                         }
-                        // Inject mouse pointer into the frame so the GIF compiler renders it
                         frame.mouse_cursor = current_mouse_pos;
 
-                        // Update host screen via Ratatui
+                        cached_out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
                         let draw_res = {
                             let _draw_timer = crate::telemetry::ScopeTimer::new("record_draw_terminal_state");
-                            let out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                            draw_terminal_state(&mut ratatui_term, &frame, elapsed, host_mouse_pos, out_filename, out_size)
+                            draw_terminal_state(
+                                &mut ratatui_term,
+                                &frame,
+                                elapsed,
+                                host_mouse_pos,
+                                out_filename,
+                                cached_out_size,
+                            )
                         };
                         if let Ok((height, cells)) = draw_res {
                             header_height = height;
                             click_here_cells = cells;
                         }
 
-                        // Send directly to background renderer
+                        last_rendered_frame = Some(frame.clone());
                         let _send_timer = crate::telemetry::ScopeTimer::new("record_send_frame");
                         let _ = renderer_tx.try_send(frame);
                     }
@@ -1508,24 +1147,20 @@ pub fn record(
             }
         }
 
-        // Wait 50ms and discard any remaining terminal input events
-        std::thread::sleep(std::time::Duration::from_millis(50));
         while event_rx.try_recv().is_ok() {}
     }
 
-    drop(_guard);
+    drop(guard);
 
     info!("interactive session finished; compiling recording in background...");
 
-    // Flush any remaining active movements or buffered characters
-    if let Some(mut tracker) = active_tracker.take() {
-        if let Some(ev) = tracker.flush() {
-            recorded_events.push(ev);
-        }
+    if let Some(mut tracker) = active_tracker.take()
+        && let Some(ev) = tracker.flush()
+    {
+        recorded_events.push(ev);
     }
     flush_char_buffer(&mut char_buffer, &mut recorded_events, &mut last_event_time);
 
-    // 9. Format and write `.tape` file
     let tape_content = crate::script::write_tape_script(
         &recorded_events,
         &out_path,
@@ -1545,13 +1180,12 @@ pub fn record(
         );
     }
 
-    // Drop the renderer tx to signal EOF, then await completion
     drop(renderer_tx);
     renderer_handle
         .join()
-        .context("awaiting background GIF renderer compilation")?;
+        .context("awaiting background renderer compilation")?;
 
-    let _ = child;
+    child.kill_and_reap();
     info!(
         tape = %tape_path.display(),
         output = %out_path.display(),

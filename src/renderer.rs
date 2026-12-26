@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
 
 pub use crate::render_common::ViewportConfig;
 
+#[allow(clippy::large_enum_variant)]
 pub enum RendererBackend {
     Gif(RenderOptions),
     Svg(SvgOptions),
@@ -32,14 +33,22 @@ impl RendererBackend {
                 font_size: render_opts.font_size,
                 embed_fonts,
                 no_system_fonts,
+                window_bar_title: render_opts.window_bar_title.clone(),
+                window_bar_font_family: render_opts.window_bar_font_family.clone(),
+                window_bar_font_size: render_opts.window_bar_font_size,
                 ..Default::default()
             }))
         } else if ext.eq_ignore_ascii_case("json") {
             Ok(RendererBackend::Json)
-        } else {
+        } else if ext.eq_ignore_ascii_case("gif") {
             let mut r_opts = render_opts.clone();
             r_opts.no_system_fonts = no_system_fonts;
             Ok(RendererBackend::Gif(r_opts))
+        } else {
+            bail!(
+                "unsupported output format for `{}` (expected .gif, .svg, .svgz, or .json)",
+                path.display()
+            )
         }
     }
 }

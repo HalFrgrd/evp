@@ -104,9 +104,9 @@ impl Theme {
     }
 
     pub fn preset_names() -> Result<Vec<String>> {
-        let mut names = load_themes()?
-            .into_iter()
-            .filter_map(|theme| theme.name)
+        let mut names = bundled_themes()?
+            .iter()
+            .filter_map(|theme| theme.name.clone())
             .collect::<Vec<_>>();
         names.sort_by_key(|name| name.to_ascii_lowercase());
         Ok(names)
@@ -301,14 +301,22 @@ fn parse_theme_json(spec: &str) -> Result<Theme> {
     patch.resolve()
 }
 
-fn load_themes() -> Result<Vec<Theme>> {
+fn bundled_themes() -> Result<&'static [Theme]> {
+    static THEMES: std::sync::OnceLock<Vec<Theme>> = std::sync::OnceLock::new();
+    if let Some(cached) = THEMES.get() {
+        return Ok(cached.as_slice());
+    }
     let patches: Vec<ThemePatch> =
         serde_json::from_str(VHS_THEMES_JSON).context("loading bundled VHS themes")?;
-    patches.into_iter().map(ThemePatch::resolve).collect()
+    let resolved = patches
+        .into_iter()
+        .map(ThemePatch::resolve)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(THEMES.get_or_init(|| resolved).as_slice())
 }
 
 fn find_theme(name: &str) -> Result<Theme> {
-    let themes = load_themes()?;
+    let themes = bundled_themes()?;
     if let Some(theme) = themes
         .iter()
         .find(|theme| theme.name.as_deref() == Some(name))

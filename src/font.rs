@@ -277,6 +277,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn loads_embedded_font_families_by_name() {
+        let jb = super::load_font_family(Some("JetBrains Mono")).expect("JetBrains Mono alias");
+        assert_eq!(
+            jb.font_set.fonts[jb.font_set.regular[0]].family_name,
+            "JetBrainsMono Nerd Font Mono"
+        );
+        assert!(jb.font_set.fonts.len() >= 10);
+
+        let noto = super::load_font_family(Some("Noto Sans Mono")).expect("Noto Sans Mono");
+        assert_eq!(
+            noto.font_set.fonts[noto.font_set.regular[0]].family_name,
+            "Noto Sans Mono"
+        );
+        // Embedded fallbacks remain attached for symbols/CJK.
+        let (sym_idx, _) = noto.font_set.select_for_char(0, '⣿');
+        assert_eq!(
+            noto.font_set.fonts[sym_idx].family_name,
+            "Noto Sans Symbols 2"
+        );
+    }
 }
 
 /// A collection of font faces organised by style.
@@ -337,48 +359,270 @@ pub struct LoadedFontFamily {
 pub fn extract_family_name(ttf_bytes: &[u8], fallback: &str) -> String {
     if let Ok(face) = ttf_parser::Face::parse(ttf_bytes, 0) {
         for name in face.names() {
-            if name.name_id == 1 {
-                if let Some(family) = name.to_string() {
-                    return family;
-                }
+            if name.name_id == 1
+                && let Some(family) = name.to_string()
+            {
+                return family;
             }
         }
     }
     fallback.to_string()
 }
 
-/// Load the requested font set. If `path` is provided, it is loaded as a custom font.
-/// Otherwise, the embedded JetBrains Mono family is loaded along with default fallbacks.
-pub fn load_font_family(path: Option<&str>) -> Result<LoadedFontFamily> {
-    if let Some(p) = path {
-        let bytes = std::fs::read(p).with_context(|| format!("reading font {p}"))?;
-        let face = FontArc::try_from_vec(bytes.clone()).context("invalid font file")?;
-        let family_name = extract_family_name(&bytes, "CustomFont");
+fn normalize_font_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
 
-        let info = FontInfo {
-            font: OnceLock::from(face),
-            source: FontSource::Custom { bytes },
-            woff2_bytes: None,
-            family_name,
-            weight: "normal".to_string(),
-            style: "normal".to_string(),
-            is_custom: true,
-        };
+fn is_default_embedded_font_alias(spec: &str) -> bool {
+    matches!(
+        normalize_font_key(spec).as_str(),
+        "jetbrainsmono"
+            | "jetbrainsmononerdfont"
+            | "jetbrainsmononerdfontmono"
+            | "jbmono"
+            | "default"
+    )
+}
 
-        let font_set = FontSet {
-            fonts: vec![info],
-            regular: vec![0],
-            bold: vec![0],
-            italic: vec![0],
-            bold_italic: vec![0],
-        };
+fn find_embedded_fallback_by_name(spec: &str) -> Option<usize> {
+    let key = normalize_font_key(spec);
+    if key.is_empty() {
+        return None;
+    }
+    EMBEDDED_FONTS
+        .iter()
+        .enumerate()
+        .skip(4)
+        .find(|(_, emb)| normalize_font_key(emb.family_name) == key)
+        .map(|(idx, _)| idx)
+}
 
+fn append_embedded_fallbacks(fonts: &mut Vec<FontInfo>, skip_embedded_idx: Option<usize>) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for (i, emb) in EMBEDDED_FONTS.iter().enumerate().skip(4) {
+        if Some(i) == skip_embedded_idx {
+            continue;
+        }
+        let font_idx = fonts.len();
+        fonts.push(FontInfo {
+            font: OnceLock::new(),
+            source: FontSource::Embedded { index: i },
+            woff2_bytes: Some(emb.bytes.to_vec()),
+            family_name: emb.family_name.to_string(),
+            weight: emb.weight.to_string(),
+            style: emb.style.to_string(),
+            is_custom: false,
+        });
+        indices.push(font_idx);
+    }
+    indices
+}
+
+fn decode_custom_font_bytes(raw_bytes: Vec<u8>, label: &str) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let looks_woff2 = raw_bytes.starts_with(b"wOF2")
+        || label.to_ascii_lowercase().ends_with(".woff2");
+    if looks_woff2 {
+        let ttf = convert_woff2_to_ttf(&mut std::io::Cursor::new(&raw_bytes))
+            .map_err(|e| anyhow!("failed to decompress WOFF2 font '{label}': {e:?}"))?;
+        Ok((ttf, Some(raw_bytes)))
+    } else {
+        Ok((raw_bytes, None))
+    }
+}
+
+fn load_custom_font_bytes(raw_bytes: Vec<u8>, label: &str) -> Result<LoadedFontFamily> {
+    let (ttf_bytes, woff2_bytes) = decode_custom_font_bytes(raw_bytes, label)?;
+    let face = FontArc::try_from_vec(ttf_bytes.clone())
+        .with_context(|| format!("invalid font file '{label}'"))?;
+    let fallback_name = std::path::Path::new(label)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CustomFont");
+    let family_name = extract_family_name(&ttf_bytes, fallback_name);
+
+    let mut fonts = vec![FontInfo {
+        font: OnceLock::from(face),
+        source: FontSource::Custom { bytes: ttf_bytes },
+        woff2_bytes,
+        family_name,
+        weight: "normal".to_string(),
+        style: "normal".to_string(),
+        is_custom: true,
+    }];
+    let fallback_indices = append_embedded_fallbacks(&mut fonts, None);
+    let chain: Vec<usize> = std::iter::once(0).chain(fallback_indices).collect();
+
+    Ok(LoadedFontFamily {
+        font_set: FontSet {
+            fonts,
+            regular: chain.clone(),
+            bold: chain.clone(),
+            italic: chain.clone(),
+            bold_italic: chain,
+        },
+        description: format!("custom font: {label} + embedded fallbacks"),
+    })
+}
+
+fn system_font_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(ref h) = home {
+            dirs.push(h.join("Library/Fonts"));
+        }
+        dirs.push(std::path::PathBuf::from("/Library/Fonts"));
+        dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(ref h) = home {
+            dirs.push(h.join(".local/share/fonts"));
+            dirs.push(h.join(".fonts"));
+        }
+        dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
+        dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+    }
+
+    dirs
+}
+
+fn search_font_in_dir(
+    dir: &std::path::Path,
+    target_key: &str,
+    depth: usize,
+    family_match: &mut Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if depth > 4 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(exact) = search_font_in_dir(&path, target_key, depth + 1, family_match) {
+                return Some(exact);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "ttf" | "otf" | "woff2") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let stem_key = normalize_font_key(stem);
+        let stripped_regular = stem_key
+            .strip_suffix("regular")
+            .unwrap_or(&stem_key);
+        if stem_key == target_key || stripped_regular == target_key {
+            return Some(path);
+        }
+        if family_match.is_none()
+            && stem_key.contains(target_key)
+            && let Ok(raw) = std::fs::read(&path)
+            && let Ok((ttf, _)) = decode_custom_font_bytes(raw, &ext)
+            && normalize_font_key(&extract_family_name(&ttf, "")) == target_key
+        {
+            *family_match = Some(path);
+        }
+    }
+    None
+}
+
+fn find_system_font(spec: &str) -> Option<std::path::PathBuf> {
+    let target_key = normalize_font_key(spec);
+    if target_key.is_empty() {
+        return None;
+    }
+    let mut family_match = None;
+    for dir in system_font_search_dirs() {
+        if let Some(exact) = search_font_in_dir(&dir, &target_key, 0, &mut family_match) {
+            return Some(exact);
+        }
+    }
+    family_match
+}
+
+/// Load the requested font set.
+///
+/// `spec` may be `None` (default embedded JetBrains Mono family), an embedded
+/// font family name (e.g. `"JetBrains Mono"`, `"Noto Sans Mono"`), a file path
+/// to a `.ttf`/`.otf`/`.woff2` font, or an installed system font family name.
+pub fn load_font_family(spec: Option<&str>) -> Result<LoadedFontFamily> {
+    let Some(raw_spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return load_default_cached();
+    };
+
+    // Primary family name in a comma-separated CSS stack if someone passed one.
+    let first_candidate = raw_spec
+        .split(',')
+        .next()
+        .unwrap_or(raw_spec)
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"');
+
+    if is_default_embedded_font_alias(raw_spec) || is_default_embedded_font_alias(first_candidate) {
+        return load_default_cached();
+    }
+
+    if let Some(emb_idx) =
+        find_embedded_fallback_by_name(raw_spec).or_else(|| find_embedded_fallback_by_name(first_candidate))
+    {
+        let emb = &EMBEDDED_FONTS[emb_idx];
+        let mut fonts = vec![FontInfo {
+            font: OnceLock::new(),
+            source: FontSource::Embedded { index: emb_idx },
+            woff2_bytes: Some(emb.bytes.to_vec()),
+            family_name: emb.family_name.to_string(),
+            weight: emb.weight.to_string(),
+            style: emb.style.to_string(),
+            is_custom: false,
+        }];
+        let fallback_indices = append_embedded_fallbacks(&mut fonts, Some(emb_idx));
+        let chain: Vec<usize> = std::iter::once(0).chain(fallback_indices).collect();
         return Ok(LoadedFontFamily {
-            font_set,
-            description: format!("explicit path: {p}"),
+            font_set: FontSet {
+                fonts,
+                regular: chain.clone(),
+                bold: chain.clone(),
+                italic: chain.clone(),
+                bold_italic: chain,
+            },
+            description: format!("embedded font: {} + fallbacks", emb.family_name),
         });
     }
 
+    let as_path = std::path::Path::new(raw_spec);
+    if as_path.is_file() {
+        let bytes = std::fs::read(as_path).with_context(|| format!("reading font {raw_spec}"))?;
+        return load_custom_font_bytes(bytes, raw_spec);
+    }
+
+    if let Some(sys_path) = find_system_font(first_candidate) {
+        let label = sys_path.to_string_lossy().into_owned();
+        let bytes = std::fs::read(&sys_path).with_context(|| format!("reading font {label}"))?;
+        return load_custom_font_bytes(bytes, &label);
+    }
+
+    Err(anyhow!(
+        "could not load font '{raw_spec}': not an embedded font family, existing font file, or installed TTF/OTF/WOFF2 system font"
+    ))
+}
+
+fn load_default_cached() -> Result<LoadedFontFamily> {
     static DEFAULT_FAMILY: OnceLock<LoadedFontFamily> = OnceLock::new();
     if let Some(cached) = DEFAULT_FAMILY.get() {
         return Ok(cached.clone());
@@ -450,8 +694,7 @@ fn load_default_font_family_internal() -> Result<LoadedFontFamily> {
     let fallback_start = fonts.len();
     let mut fallback_names = Vec::new();
 
-    for i in 4..10 {
-        let emb = &EMBEDDED_FONTS[i];
+    for (i, emb) in EMBEDDED_FONTS.iter().enumerate().skip(4) {
         fonts.push(FontInfo {
             font: OnceLock::new(),
             source: FontSource::Embedded { index: i },

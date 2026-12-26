@@ -38,6 +38,13 @@ pub fn spawn_json_stream(
 }
 
 pub fn render_json(rec: &Recording, out: &Path) -> Result<()> {
+    if rec.frames.is_empty() {
+        return Err(anyhow!("json renderer received no frames"));
+    }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory for {}", out.display()))?;
+    }
     let bytes = serde_json::to_vec_pretty(rec).context("serialising recording")?;
     std::fs::write(out, bytes).with_context(|| format!("writing {}", out.display()))
 }
@@ -58,10 +65,8 @@ fn run_json_stream_worker(
     }
 
     let recording = builder.finish();
-    let bytes = serde_json::to_vec_pretty(&recording).context("serialising recording")?;
-    std::fs::write(&output, bytes).with_context(|| format!("writing {}", output.display()))?;
     if recording.frames.is_empty() {
         return Err(anyhow!("json renderer received no frames"));
     }
-    Ok(())
+    render_json(&recording, &output)
 }

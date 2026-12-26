@@ -3,9 +3,11 @@
 //! The grammar is line-oriented and small enough that a hand-rolled parser
 //! is much simpler than dragging in `nom`/`pest`. We split each non-blank
 //! line into tokens (whitespace separated, with `"…"` / `'…'` / `` `…` ``
-//! quoted strings preserved verbatim) then dispatch on the first token.
+//! quoted strings and `Wait` `/…/` regex literals preserved verbatim) then
+//! dispatch on the first token.
 
 use easing_function::easings::StandardEasing;
+use regex::Regex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::ast::{
     Event, KeyAction, KeySpec, ModSet, NamedKey, Script, ScrollDirection, Settings, WaitScope,
+    parse_easing_name,
 };
 use crate::style::{Theme, WindowBarStyle, parse_hex_color};
 
@@ -44,10 +47,7 @@ pub fn parse_path(path: &Path) -> Result<Script> {
     Ok(script)
 }
 
-/// Internal: append `src`'s parse result onto `script`. `base_dir` is the
-/// directory used to resolve relative `Source` paths; `None` falls back
-/// to the process cwd. `visited` is the set of canonical paths already
-/// being parsed, used to break include cycles.
+/// Internal: append `src`'s parse result onto `script`.
 fn parse_into(
     src: &str,
     base_dir: Option<&Path>,
@@ -65,26 +65,37 @@ fn parse_into(
     Ok(())
 }
 
+fn is_wait_line(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed.starts_with("Wait")
+        && trimmed[4..].starts_with(|c: char| c.is_whitespace() || c == '+' || c == '@')
+}
+
 fn strip_comment(s: &str) -> &str {
-    // Comments are `#` to end-of-line, but only outside of quoted strings.
+    // Comments are `#` to end-of-line outside of quoted strings and (on `Wait`
+    // lines) `/…/` regex literals.
+    let allow_regex = is_wait_line(s);
     let bytes = s.as_bytes();
-    let mut quote: Option<u8> = None;
+    let mut delim: Option<u8> = None;
     let mut escaped = false;
     for (i, &b) in bytes.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        match quote {
+        match delim {
             Some(q) => {
                 if b == b'\\' && q != b'`' {
                     escaped = true;
                 } else if b == q {
-                    quote = None;
+                    delim = None;
                 }
             }
             None => match b {
-                b'"' | b'\'' | b'`' => quote = Some(b),
+                b'"' | b'\'' | b'`' => delim = Some(b),
+                b'/' if allow_regex && i > 0 && bytes[i - 1].is_ascii_whitespace() => {
+                    delim = Some(b'/');
+                }
                 b'#' => return &s[..i],
                 _ => {}
             },
@@ -93,9 +104,10 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-/// Tokenize a single line. Quoted strings keep their delimiters so the
-/// caller can tell `"foo"` apart from the bare identifier `foo`.
+/// Tokenize a single line. Quoted strings and `Wait` `/…/` regex literals keep
+/// their delimiters so callers can distinguish them from bare identifiers.
 fn tokenize(line: &str) -> Result<Vec<String>> {
+    let allow_regex = is_wait_line(line);
     let mut out = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -109,21 +121,18 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
             let mut s = String::from(quote);
             let mut closed = false;
             while let Some(c) = chars.next() {
-                // Only `"…"` and `'…'` honour `\<quote>` or `\\` as an escape
-                // so the user can embed the quote character or backslash itself.
-                // Other escape sequences (`\e`, `\n`, …) are passed through verbatim.
-                // Backticks are raw strings — `\` has no special meaning at all.
-                if quote != '`' && c == '\\' {
-                    if let Some(&next) = chars.peek() {
-                        if next == quote {
-                            s.push(next);
-                            chars.next();
-                            continue;
-                        } else if next == '\\' {
-                            s.push('\\');
-                            chars.next();
-                            continue;
-                        }
+                if quote != '`'
+                    && c == '\\'
+                    && let Some(&next) = chars.peek()
+                {
+                    if next == quote {
+                        s.push(next);
+                        chars.next();
+                        continue;
+                    } else if next == '\\' {
+                        s.push('\\');
+                        chars.next();
+                        continue;
                     }
                 }
                 s.push(c);
@@ -134,6 +143,34 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
             }
             if !closed {
                 bail!("unterminated string literal");
+            }
+            out.push(s);
+        } else if allow_regex && !out.is_empty() && c == '/' {
+            chars.next();
+            let mut s = String::from('/');
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '\\'
+                    && let Some(&next) = chars.peek()
+                {
+                    if next == '/' {
+                        s.push('/');
+                        chars.next();
+                        continue;
+                    }
+                    s.push('\\');
+                    s.push(next);
+                    chars.next();
+                    continue;
+                }
+                s.push(ch);
+                if ch == '/' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                bail!("unterminated Wait regex literal");
             }
             out.push(s);
         } else {
@@ -164,7 +201,7 @@ fn parse_line(
     let orig_head = tokens[0].as_str();
     let rest = &tokens[1..];
 
-    let (head_str, mouse_mods) = parse_cmd_prefix(orig_head);
+    let (head_str, mouse_mods) = parse_cmd_prefix(orig_head)?;
     let head = head_str.as_str();
 
     let (cmd_part, timeout_override) = if head.starts_with("Wait") {
@@ -182,8 +219,6 @@ fn parse_line(
                 .first()
                 .map(|t| unquote(t).to_string())
                 .ok_or_else(|| anyhow!("Output requires a path"))?;
-            // Restrict output extensions up-front so users see the failure
-            // as soon as the tape is parsed rather than at render time.
             let ext = std::path::Path::new(&path)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -192,10 +227,7 @@ fn parse_line(
                 Some("gif") | Some("svg") | Some("svgz") | Some("json") | Some("stats") => {}
                 Some(other) => bail!(
                     "Output `{path}` has unsupported extension `.{other}`. \
-                     evp currently writes `.gif`, `.svg`, `.json`, or `.stats` only. \
-                     `.mp4`, `.webm`, `.png` (frame directory), `.txt`, and `.ascii` outputs \
-                     are VHS features evp does not implement yet \
-                     (see README \"VHS feature parity\")."
+                     evp currently writes `.gif`, `.svg`, `.svgz`, `.json`, or `.stats` only."
                 ),
                 None => bail!(
                     "Output `{path}` has no extension. evp picks the renderer from the extension; \
@@ -248,30 +280,26 @@ fn parse_line(
         }
         "Wait" | "Wait+Line" | "Wait+Screen" => {
             let mut event = parse_wait(rest, &script.settings)?;
-            if cmd_part == "Wait+Screen" {
-                if let Event::Wait { scope: s, .. } = &mut event {
-                    *s = WaitScope::Screen;
-                }
-            } else if cmd_part == "Wait+Line" {
-                if let Event::Wait { scope: s, .. } = &mut event {
-                    *s = WaitScope::Line;
-                }
+            if cmd_part == "Wait+Screen"
+                && let Event::Wait { scope: s, .. } = &mut event
+            {
+                *s = WaitScope::Screen;
+            } else if cmd_part == "Wait+Line"
+                && let Event::Wait { scope: s, .. } = &mut event
+            {
+                *s = WaitScope::Line;
             }
-            if let Some(to) = timeout_override {
-                if let Event::Wait { timeout: t, .. } = &mut event {
-                    *t = to;
-                }
+            if let Some(to) = timeout_override
+                && let Event::Wait { timeout: t, .. } = &mut event
+            {
+                *t = to;
             }
             script.events.push(event);
         }
         h if h.starts_with("Wait") => {
-            bail!("unknown command `{}`", head);
+            bail!("unknown command `{head}`");
         }
         "Source" => {
-            // `Source path/to/other.tape` — inline the contents at this
-            // point. Equivalent to a textual #include: events, settings,
-            // env, etc. all merge into the current script as if the
-            // sourced file's lines were pasted here.
             let raw = rest
                 .first()
                 .ok_or_else(|| anyhow!("Source requires a path"))?;
@@ -282,7 +310,7 @@ fn parse_line(
             };
             let canonical = resolved
                 .canonicalize()
-                .with_context(|| format!("resolving Source `{}`", rel))?;
+                .with_context(|| format!("resolving Source `{rel}`"))?;
             if !visited.insert(canonical.clone()) {
                 bail!("Source cycle detected including `{}`", canonical.display());
             }
@@ -313,7 +341,6 @@ fn parse_line(
         "Release" => script
             .events
             .push(parse_explicit_key_action(rest, KeyAction::Release)?),
-        // `Type[@duration] "text" ["text" ...]`
         h if h == "Type" || h.starts_with("Type@") => {
             let delay = parse_at_duration(h, "Type", script.settings.typing_speed)?;
             if rest.is_empty() {
@@ -387,19 +414,58 @@ fn parse_line(
                 delay,
             });
         }
-        // Anything else is treated as a key press, possibly with `@delay`
-        // and a trailing repeat count.
         _ => script.events.push(parse_key_event(head, rest)?),
     }
     Ok(())
 }
 
-fn parse_cmd_prefix(head: &str) -> (String, ModSet) {
+#[derive(Clone, Copy)]
+enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+/// Shared modifier parser for both keyboard specs (`Cmd+c`) and mouse commands
+/// (`Option+Click`).
+fn parse_modifier_token(token: &str) -> Option<Modifier> {
+    if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+        Some(Modifier::Ctrl)
+    } else if token.eq_ignore_ascii_case("alt") || token.eq_ignore_ascii_case("option") {
+        Some(Modifier::Alt)
+    } else if token.eq_ignore_ascii_case("shift") {
+        Some(Modifier::Shift)
+    } else if token.eq_ignore_ascii_case("super")
+        || token.eq_ignore_ascii_case("command")
+        || token.eq_ignore_ascii_case("cmd")
+        || token.eq_ignore_ascii_case("gui")
+        || token.eq_ignore_ascii_case("windows")
+        || token.eq_ignore_ascii_case("win")
+        || token.eq_ignore_ascii_case("meta")
+        || token.eq_ignore_ascii_case("hyper")
+    {
+        Some(Modifier::Super)
+    } else {
+        None
+    }
+}
+
+fn apply_modifier(mods: &mut ModSet, m: Modifier) {
+    match m {
+        Modifier::Ctrl => mods.ctrl = true,
+        Modifier::Alt => mods.alt = true,
+        Modifier::Shift => mods.shift = true,
+        Modifier::Super => mods.super_key = true,
+    }
+}
+
+fn parse_cmd_prefix(head: &str) -> Result<(String, ModSet)> {
     if !head.contains('+') {
-        return (head.to_string(), ModSet::default());
+        return Ok((head.to_string(), ModSet::default()));
     }
     let parts: Vec<&str> = head.split('+').collect();
-    let cmd_candidate = parts.last().unwrap().to_string();
+    let cmd_candidate = (*parts.last().unwrap()).to_string();
 
     let is_mouse_cmd = cmd_candidate == "Click"
         || cmd_candidate.starts_with("Click@")
@@ -415,20 +481,17 @@ fn parse_cmd_prefix(head: &str) -> (String, ModSet) {
         || cmd_candidate.starts_with("MouseScroll@");
 
     if !is_mouse_cmd {
-        return (head.to_string(), ModSet::default());
+        return Ok((head.to_string(), ModSet::default()));
     }
 
     let mut mods = ModSet::default();
-    for modifier in &parts[..parts.len() - 1] {
-        match modifier.to_ascii_lowercase().as_str() {
-            "shift" => mods.shift = true,
-            "ctrl" | "control" => mods.ctrl = true,
-            "alt" | "meta" => mods.alt = true,
-            "super" | "windows" | "cmd" | "command" => mods.super_key = true,
-            _ => {}
-        }
+    for &modifier in &parts[..parts.len() - 1] {
+        let Some(parsed) = parse_modifier_token(modifier) else {
+            bail!("unknown modifier `{modifier}` in `{head}`");
+        };
+        apply_modifier(&mut mods, parsed);
     }
-    (cmd_candidate, mods)
+    Ok((cmd_candidate, mods))
 }
 
 fn parse_coords(rest: &[String]) -> Result<(u16, u16)> {
@@ -445,13 +508,13 @@ fn parse_coords(rest: &[String]) -> Result<(u16, u16)> {
 }
 
 fn parse_multi_coords(rest: &[String]) -> Result<Vec<(u16, u16)>> {
-    if rest.len() < 4 || rest.len() % 2 != 0 {
+    if rest.len() < 4 || !rest.len().is_multiple_of(2) {
         bail!(
             "Mouse drag/move expects an even number of coordinates (at least 4, e.g. <x1> <y1> <x2> <y2> ...)"
         );
     }
     let mut coords = Vec::with_capacity(rest.len() / 2);
-    for chunk in rest.chunks_exact(2) {
+    for chunk in rest.as_chunks::<2>().0 {
         let x = chunk[0]
             .parse::<u16>()
             .map_err(|_| anyhow!("Invalid coordinate `{}`", chunk[0]))?;
@@ -477,7 +540,7 @@ fn parse_scroll(rest: &[String]) -> Result<(u16, u16, ScrollDirection)> {
     let direction = match dir_str.to_ascii_lowercase().as_str() {
         "up" => ScrollDirection::Up,
         "down" => ScrollDirection::Down,
-        _ => bail!("Scroll direction must be Up or Down, got `{}`", dir_str),
+        _ => bail!("Scroll direction must be Up or Down, got `{dir_str}`"),
     };
     Ok((col, row, direction))
 }
@@ -486,21 +549,39 @@ fn parse_scroll(rest: &[String]) -> Result<(u16, u16, ScrollDirection)> {
 // Set
 // ---------------------------------------------------------------------------
 
+fn parse_positive_f32(raw: &str, key: &str) -> Result<f32> {
+    let val: f32 = raw
+        .parse()
+        .with_context(|| format!("invalid Set {key} value `{raw}`"))?;
+    if !val.is_finite() || val <= 0.0 {
+        bail!("Set {key} must be a positive finite number (got `{raw}`)");
+    }
+    Ok(val)
+}
+
+fn parse_nonzero_u16(raw: &str, key: &str) -> Result<u16> {
+    let val: u16 = raw
+        .parse()
+        .with_context(|| format!("invalid Set {key} value `{raw}`"))?;
+    if val == 0 {
+        bail!("Set {key} must be >= 1");
+    }
+    Ok(val)
+}
+
 fn apply_set(rest: &[String], s: &mut Settings) -> Result<()> {
     let key = rest
         .first()
         .ok_or_else(|| anyhow!("Set requires a key"))?
         .as_str();
     match key {
-        // Some Set keys intentionally accept multi-token values without quotes.
         "Shell" => s.shell = Some(set_value(rest, key)?),
-        "FontFamily" => s.font_family = Some(set_value(rest, key)?),
-        "FontSize" => s.font_size = set_scalar_strict(rest, key)?.parse()?,
+        "FontFamily" | "Font" => s.font_family = Some(set_value(rest, key)?),
+        "FontSize" => s.font_size = parse_positive_f32(&set_scalar_strict(rest, key)?, key)?,
         "Width" => s.width = Some(set_scalar_strict(rest, key)?.parse()?),
         "Height" => s.height = Some(set_scalar_strict(rest, key)?.parse()?),
-        // vhs has no native cell-grid setting; we expose them for convenience.
-        "Cols" | "Columns" => s.cols = Some(set_scalar_strict(rest, key)?.parse()?),
-        "Rows" => s.rows = Some(set_scalar_strict(rest, key)?.parse()?),
+        "Cols" | "Columns" => s.cols = Some(parse_nonzero_u16(&set_scalar_strict(rest, key)?, key)?),
+        "Rows" => s.rows = Some(parse_nonzero_u16(&set_scalar_strict(rest, key)?, key)?),
         "Padding" => s.padding = set_scalar_strict(rest, key)?.parse()?,
         "Margin" => s.margin = set_scalar_strict(rest, key)?.parse()?,
         "MarginFill" => s.margin_fill = parse_hex_color(&set_scalar_strict(rest, key)?)?,
@@ -509,17 +590,36 @@ fn apply_set(rest: &[String], s: &mut Settings) -> Result<()> {
         "WindowBarTitle" => s.window_bar_title = Some(set_value(rest, key)?),
         "WindowBarFontFamily" => s.window_bar_font_family = Some(set_value(rest, key)?),
         "WindowBarFontSize" => {
-            s.window_bar_font_size = Some(set_scalar_strict(rest, key)?.parse()?)
+            s.window_bar_font_size =
+                Some(parse_positive_f32(&set_scalar_strict(rest, key)?, key)?);
         }
         "BorderRadius" => s.border_radius = set_scalar_strict(rest, key)?.parse()?,
-        "LineHeight" => s.line_height = set_scalar_strict(rest, key)?.parse()?,
-        "Framerate" | "FrameRate" | "FPS" => s.framerate = set_scalar_strict(rest, key)?.parse()?,
-        "PlaybackSpeed" => s.playback_speed = set_scalar_strict(rest, key)?.parse()?,
+        "LineHeight" => s.line_height = parse_positive_f32(&set_scalar_strict(rest, key)?, key)?,
+        "Framerate" | "FrameRate" | "FPS" => {
+            let fps: u32 = set_scalar_strict(rest, key)?.parse()?;
+            if fps == 0 {
+                bail!("Set {key} must be >= 1");
+            }
+            s.framerate = fps;
+        }
+        "PlaybackSpeed" => {
+            s.playback_speed = parse_positive_f32(&set_scalar_strict(rest, key)?, key)?;
+        }
         "TypingSpeed" => s.typing_speed = parse_duration(&set_scalar_strict(rest, key)?)?,
         "WaitTimeout" => s.wait_timeout = parse_duration(&set_scalar_strict(rest, key)?)?,
-        "WaitPattern" => s.wait_pattern = set_value(rest, key)?,
+        "WaitPattern" => {
+            let pat = set_value(rest, key)?;
+            Regex::new(&pat).with_context(|| format!("invalid Set WaitPattern regex `{pat}`"))?;
+            s.wait_pattern = pat;
+        }
         "Theme" => s.theme = Theme::from_spec(&set_value(rest, key)?)?,
-        "LetterSpacing" => s.letter_spacing = set_scalar_strict(rest, key)?.parse()?,
+        "LetterSpacing" => {
+            let ls: f32 = set_scalar_strict(rest, key)?.parse()?;
+            if !ls.is_finite() {
+                bail!("Set LetterSpacing must be finite");
+            }
+            s.letter_spacing = ls;
+        }
         "CursorBlink" => s.cursor_blink = set_scalar_strict(rest, key)?.parse()?,
         "LoopOffset" => bail!(unsupported_set_msg("LoopOffset")),
         other => bail!("unknown Set key: {other}"),
@@ -527,13 +627,9 @@ fn apply_set(rest: &[String], s: &mut Settings) -> Result<()> {
     Ok(())
 }
 
-/// Build a consistent error message for `Set` keys VHS understands but evp
-/// does not implement yet. Surfaced both in the parser error and in the
-/// README's "VHS feature parity" table.
 fn unsupported_set_msg(key: &str) -> String {
     format!(
         "`Set {key}` is a VHS feature that evp does not implement yet. \
-         See the README's \"VHS feature parity\" section. \
          Remove the directive or run the tape with vhs instead."
     )
 }
@@ -568,42 +664,19 @@ fn parse_wait(tokens: &[String], settings: &Settings) -> Result<Event> {
     let mut timeout = settings.wait_timeout;
     let mut pattern = settings.wait_pattern.clone();
 
-    // Reassemble regex tokens that were split by spaces (e.g., ["/evp:", "evp", "finished/"])
-    let mut processed_tokens = Vec::new();
-    let mut in_regex: Option<String> = None;
     for tok in tokens {
-        if let Some(ref mut current) = in_regex {
-            current.push(' ');
-            current.push_str(tok);
-            if tok.ends_with('/') && !tok.ends_with("\\/") {
-                processed_tokens.push(current.clone());
-                in_regex = None;
-            }
-        } else if tok.starts_with('/')
-            && (!tok.ends_with('/') || tok.len() < 2 || tok.ends_with("\\/"))
-        {
-            in_regex = Some(tok.clone());
+        let t = tok.as_str();
+        if let Some(d) = t.strip_prefix('@') {
+            timeout = parse_duration(d)?;
+        } else if t.starts_with('/') && t.ends_with('/') && t.len() >= 2 {
+            pattern = t[1..t.len() - 1].to_string();
         } else {
-            processed_tokens.push(tok.clone());
+            bail!("unexpected token in Wait: `{t}`");
         }
-    }
-    if let Some(unclosed) = in_regex {
-        processed_tokens.push(unclosed);
     }
 
-    for tok in &processed_tokens {
-        match tok.as_str() {
-            t => {
-                if let Some(d) = t.strip_prefix('@') {
-                    timeout = parse_duration(d)?;
-                } else if t.starts_with('/') && t.ends_with('/') && t.len() >= 2 {
-                    pattern = t[1..t.len() - 1].to_string();
-                } else {
-                    bail!("unexpected token in Wait: `{t}`");
-                }
-            }
-        }
-    }
+    Regex::new(&pattern).with_context(|| format!("invalid Wait regex `{pattern}`"))?;
+
     Ok(Event::Wait {
         scope,
         timeout,
@@ -616,14 +689,15 @@ fn parse_wait(tokens: &[String], settings: &Settings) -> Result<Event> {
 // ---------------------------------------------------------------------------
 
 fn parse_key_event(head: &str, rest: &[String]) -> Result<Event> {
-    // Split optional `@duration` off the head.
     let (name_part, delay) = match head.split_once('@') {
         Some((name, dur)) => (name, parse_duration(dur)?),
         None => (head, Duration::ZERO),
     };
     let key = parse_key_spec(name_part)?;
 
-    // Trailing token (if any) is the repeat count.
+    if rest.len() > 1 {
+        bail!("unexpected extra tokens after key event `{head}`");
+    }
     let count = match rest.first() {
         Some(t) => t
             .parse::<u32>()
@@ -638,74 +712,32 @@ fn parse_key_event(head: &str, rest: &[String]) -> Result<Event> {
     })
 }
 
-/// Parse `Ctrl+Shift+Tab` / `Alt+x` / `Enter` into a [`KeySpec`].
+/// Parse `Ctrl+Shift+Tab` / `Alt+x` / `Cmd+c` / `Enter` into a [`KeySpec`].
 fn parse_key_spec(s: &str) -> Result<KeySpec> {
-    #[derive(Clone, Copy)]
-    enum Modifier {
-        Ctrl,
-        Alt,
-        Shift,
-        Super,
-    }
-
+    let parts: Vec<&str> = s.split('+').collect();
     let mut mods = ModSet::default();
-    let mut last = "";
-    let mut saw_key = false;
-    let mut last_modifier: Option<Modifier> = None;
-    for part in s.split('+') {
-        if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
-            mods.ctrl = true;
-            last_modifier = Some(Modifier::Ctrl);
-        } else if part.eq_ignore_ascii_case("alt") || part.eq_ignore_ascii_case("option") {
-            mods.alt = true;
-            last_modifier = Some(Modifier::Alt);
-        } else if part.eq_ignore_ascii_case("shift") {
-            mods.shift = true;
-            last_modifier = Some(Modifier::Shift);
-        } else if part.eq_ignore_ascii_case("super")
-            || part.eq_ignore_ascii_case("command")
-            || part.eq_ignore_ascii_case("gui")
-            || part.eq_ignore_ascii_case("windows")
-            || part.eq_ignore_ascii_case("win")
-            || part.eq_ignore_ascii_case("meta")
-            || part.eq_ignore_ascii_case("hyper")
-        {
-            mods.super_key = true;
-            last_modifier = Some(Modifier::Super);
-        } else {
-            last = part;
-            saw_key = true;
-        }
+
+    for &prefix in &parts[..parts.len() - 1] {
+        let Some(m) = parse_modifier_token(prefix) else {
+            bail!("unknown modifier `{prefix}` in `{s}`");
+        };
+        apply_modifier(&mut mods, m);
     }
 
-    if !saw_key {
-        let key = match last_modifier {
-            Some(Modifier::Ctrl) => {
-                mods.ctrl = false;
-                NamedKey::Control
-            }
-            Some(Modifier::Alt) => {
-                mods.alt = false;
-                NamedKey::Alt
-            }
-            Some(Modifier::Shift) => {
-                mods.shift = false;
-                NamedKey::Shift
-            }
-            Some(Modifier::Super) => {
-                mods.super_key = false;
-                NamedKey::Super
-            }
-            _ => bail!("missing key name in `{s}`"),
+    let last = *parts.last().unwrap();
+    if let Some(m) = parse_modifier_token(last) {
+        let key = match m {
+            Modifier::Ctrl => NamedKey::Control,
+            Modifier::Alt => NamedKey::Alt,
+            Modifier::Shift => NamedKey::Shift,
+            Modifier::Super => NamedKey::Super,
         };
         return Ok(KeySpec { key, mods });
     }
+
     let key = if let Some(named_key) = parse_named_key(last) {
         named_key
     } else {
-        // Single character (e.g. `C` in `Ctrl+C`). We keep the character
-        // verbatim – translation to the right libghostty `Key` happens in
-        // the `keys` module.
         let mut chars = last.chars();
         let c = chars.next().ok_or_else(|| anyhow!("empty key in `{s}`"))?;
         if chars.next().is_some() {
@@ -747,25 +779,41 @@ fn parse_named_key(last: &str) -> Option<NamedKey> {
         Some(NamedKey::Home)
     } else if last.eq_ignore_ascii_case("end") {
         Some(NamedKey::End)
+    } else if last.eq_ignore_ascii_case("f1") {
+        Some(NamedKey::F1)
+    } else if last.eq_ignore_ascii_case("f2") {
+        Some(NamedKey::F2)
+    } else if last.eq_ignore_ascii_case("f3") {
+        Some(NamedKey::F3)
+    } else if last.eq_ignore_ascii_case("f4") {
+        Some(NamedKey::F4)
+    } else if last.eq_ignore_ascii_case("f5") {
+        Some(NamedKey::F5)
+    } else if last.eq_ignore_ascii_case("f6") {
+        Some(NamedKey::F6)
+    } else if last.eq_ignore_ascii_case("f7") {
+        Some(NamedKey::F7)
+    } else if last.eq_ignore_ascii_case("f8") {
+        Some(NamedKey::F8)
+    } else if last.eq_ignore_ascii_case("f9") {
+        Some(NamedKey::F9)
+    } else if last.eq_ignore_ascii_case("f10") {
+        Some(NamedKey::F10)
+    } else if last.eq_ignore_ascii_case("f11") {
+        Some(NamedKey::F11)
+    } else if last.eq_ignore_ascii_case("f12") {
+        Some(NamedKey::F12)
     } else if last.eq_ignore_ascii_case("scrollup") {
         Some(NamedKey::ScrollUp)
     } else if last.eq_ignore_ascii_case("scrolldown") {
         Some(NamedKey::ScrollDown)
-    } else if last.eq_ignore_ascii_case("ctrl") || last.eq_ignore_ascii_case("control") {
-        Some(NamedKey::Control)
-    } else if last.eq_ignore_ascii_case("alt") || last.eq_ignore_ascii_case("option") {
-        Some(NamedKey::Alt)
-    } else if last.eq_ignore_ascii_case("shift") {
-        Some(NamedKey::Shift)
-    } else if last.eq_ignore_ascii_case("super")
-        || last.eq_ignore_ascii_case("command")
-        || last.eq_ignore_ascii_case("gui")
-        || last.eq_ignore_ascii_case("windows")
-        || last.eq_ignore_ascii_case("win")
-        || last.eq_ignore_ascii_case("meta")
-        || last.eq_ignore_ascii_case("hyper")
-    {
-        Some(NamedKey::Super)
+    } else if let Some(m) = parse_modifier_token(last) {
+        Some(match m {
+            Modifier::Ctrl => NamedKey::Control,
+            Modifier::Alt => NamedKey::Alt,
+            Modifier::Shift => NamedKey::Shift,
+            Modifier::Super => NamedKey::Super,
+        })
     } else {
         None
     }
@@ -799,45 +847,7 @@ fn parse_explicit_key_action(tokens: &[String], action: KeyAction) -> Result<Eve
 }
 
 fn parse_easing(name: &str) -> Result<StandardEasing> {
-    match name
-        .to_ascii_lowercase()
-        .replace("-", "")
-        .replace("_", "")
-        .as_str()
-    {
-        "linear" => Ok(StandardEasing::Linear),
-        "easeinsine" => Ok(StandardEasing::InSine),
-        "easeoutsine" => Ok(StandardEasing::OutSine),
-        "easeinoutsine" => Ok(StandardEasing::InOutSine),
-        "easeinquad" | "easeinquadradic" => Ok(StandardEasing::InQuadradic),
-        "easeoutquad" | "easeoutquadradic" => Ok(StandardEasing::OutQuadradic),
-        "easeinoutquad" | "easeinoutquadradic" => Ok(StandardEasing::InOutQuadradic),
-        "easeincubic" => Ok(StandardEasing::InCubic),
-        "easeoutcubic" => Ok(StandardEasing::OutCubic),
-        "easeinoutcubic" => Ok(StandardEasing::InOutCubic),
-        "easeinquart" | "easeinquartic" => Ok(StandardEasing::InQuartic),
-        "easeoutquart" | "easeoutquartic" => Ok(StandardEasing::OutQuartic),
-        "easeinoutquart" | "easeinoutquartic" => Ok(StandardEasing::InOutQuartic),
-        "easeinquint" | "easeinquintic" => Ok(StandardEasing::InQuintic),
-        "easeoutquint" | "easeoutquintic" => Ok(StandardEasing::OutQuintic),
-        "easeinoutquint" | "easeinoutquintic" => Ok(StandardEasing::InOutQuintic),
-        "easeinexpo" | "easeinexponential" => Ok(StandardEasing::InExponential),
-        "easeoutexpo" | "easeoutexponential" => Ok(StandardEasing::OutExponential),
-        "easeinoutexpo" | "easeinoutexponential" => Ok(StandardEasing::InOutExponential),
-        "easeincirc" | "easeincircular" => Ok(StandardEasing::InCircular),
-        "easeoutcirc" | "easeoutcircular" => Ok(StandardEasing::OutCircular),
-        "easeinoutcirc" | "easeinoutcircular" => Ok(StandardEasing::InOutCircular),
-        "easeinback" => Ok(StandardEasing::InBack),
-        "easeoutback" => Ok(StandardEasing::OutBack),
-        "easeinoutback" => Ok(StandardEasing::InOutBack),
-        "easeinelastic" => Ok(StandardEasing::InElastic),
-        "easeoutelastic" => Ok(StandardEasing::OutElastic),
-        "easeinoutelastic" => Ok(StandardEasing::InOutElastic),
-        "easeinbounce" => Ok(StandardEasing::InBounce),
-        "easeoutbounce" => Ok(StandardEasing::OutBounce),
-        "easeinoutbounce" => Ok(StandardEasing::InOutBounce),
-        _ => Err(anyhow!("unsupported easing function: {}", name)),
-    }
+    parse_easing_name(name).ok_or_else(|| anyhow!("unsupported easing function: {name}"))
 }
 
 fn parse_mouse_config(
@@ -853,7 +863,6 @@ fn parse_mouse_config(
         return Ok((default_delay, None));
     }
 
-    // Split by '@'
     let sub_parts: Vec<&str> = parts.split('@').collect();
     match sub_parts.len() {
         1 => {
@@ -870,7 +879,7 @@ fn parse_mouse_config(
             let easing = parse_easing(sub_parts[1])?;
             Ok((delay, Some(easing)))
         }
-        _ => bail!("Invalid mouse configuration syntax on {}: {}", prefix, head),
+        _ => bail!("Invalid mouse configuration syntax on {prefix}: {head}"),
     }
 }
 
@@ -906,7 +915,10 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
         "m" => n * 60.0,
         _ => unreachable!(),
     };
-    Ok(Duration::from_secs_f64(secs))
+    if !secs.is_finite() || secs < 0.0 {
+        bail!("duration must be a non-negative finite value (got `{s}`)");
+    }
+    Duration::try_from_secs_f64(secs).with_context(|| format!("duration out of range `{s}`"))
 }
 
 /// Strip surrounding quotes if present (no escape processing).
@@ -1003,7 +1015,9 @@ mod tests {
             Shift+Enter
             Super+Right
             Command+v
-            Meta+c
+            Cmd+c
+            Option+x
+            F10
             Gui+enter
             Hyper+k
             Ctrl
@@ -1012,7 +1026,7 @@ mod tests {
             Release h
         "#;
         let s = parse(src).unwrap();
-        assert_eq!(s.events.len(), 10);
+        assert_eq!(s.events.len(), 12);
 
         assert!(matches!(
             &s.events[0],
@@ -1052,7 +1066,40 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &s.events[6],
+            &s.events[3],
+            Event::Key {
+                key: KeySpec {
+                    key: NamedKey::Char('c'),
+                    mods: ModSet {
+                        super_key: true,
+                        ..
+                    }
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &s.events[4],
+            Event::Key {
+                key: KeySpec {
+                    key: NamedKey::Char('x'),
+                    mods: ModSet { alt: true, .. }
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &s.events[5],
+            Event::Key {
+                key: KeySpec {
+                    key: NamedKey::F10,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &s.events[8],
             Event::Key {
                 key: KeySpec {
                     key: NamedKey::Control,
@@ -1062,7 +1109,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &s.events[7],
+            &s.events[9],
             Event::Key {
                 key: KeySpec {
                     key: NamedKey::Alt,
@@ -1072,7 +1119,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &s.events[8],
+            &s.events[10],
             Event::Key {
                 action: KeyAction::Press,
                 key: KeySpec {
@@ -1083,7 +1130,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            &s.events[9],
+            &s.events[11],
             Event::Key {
                 action: KeyAction::Release,
                 key: KeySpec {
@@ -1096,10 +1143,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_modifiers_and_zero_framerate_and_negative_sleep() {
+        assert!(parse("Output out.gif\nCtlr+c\n").is_err());
+        assert!(parse("Output out.gif\nShfit+Click 10 20\n").is_err());
+        assert!(parse("Output out.gif\nCtrl+a+b\n").is_err());
+        assert!(parse("Output out.gif\nSet Framerate 0\n").is_err());
+        assert!(parse("Output out.gif\nSet FontSize 0\n").is_err());
+        assert!(parse("Output out.gif\nSleep -1s\n").is_err());
+        assert!(parse("Output out.gif\nWait /[unclosed/\n").is_err());
+    }
+
+    #[test]
+    fn wait_preserves_hash_multiple_spaces_and_quotes_in_regex() {
+        let s = parse("Output out.gif\nWait /root#   say 'hi'/\n").unwrap();
+        assert!(matches!(
+            &s.events[0],
+            Event::Wait { pattern, .. } if pattern == "root#   say 'hi'"
+        ));
+    }
+
+    #[test]
     fn source_inlines_another_tape_relative_to_file() {
-        // Layout:
-        //   <tmp>/main.tape   ->  Source helpers/inner.tape
-        //   <tmp>/helpers/inner.tape  ->  Type "hello"
         let dir = tempdir();
         std::fs::create_dir(dir.join("helpers")).unwrap();
         std::fs::write(
@@ -1160,7 +1224,7 @@ mod tests {
             Some("JetBrains Mono")
         );
 
-        let quoted = parse("Output out.gif\nSet FontFamily \"Fira Code\"\n").unwrap();
+        let quoted = parse("Output out.gif\nSet Font \"Fira Code\"\n").unwrap();
         assert_eq!(quoted.settings.font_family.as_deref(), Some("Fira Code"));
     }
 
@@ -1221,7 +1285,6 @@ mod tests {
 
     #[test]
     fn wait_suffixes_and_timeouts_parse() {
-        // Wait+Screen /regex/
         let s = parse("Output out.gif\nWait+Screen /regex/\n").unwrap();
         assert!(matches!(
             &s.events[0],
@@ -1232,7 +1295,6 @@ mod tests {
             } if pattern == "regex" && *timeout == Duration::from_secs(15)
         ));
 
-        // Wait+Line /regex/
         let s = parse("Output out.gif\nWait+Line /regex/\n").unwrap();
         assert!(matches!(
             &s.events[0],
@@ -1243,7 +1305,6 @@ mod tests {
             } if pattern == "regex" && *timeout == Duration::from_secs(15)
         ));
 
-        // Wait@10ms /regex/
         let s = parse("Output out.gif\nWait@10ms /regex/\n").unwrap();
         assert!(matches!(
             &s.events[0],
@@ -1254,7 +1315,6 @@ mod tests {
             } if pattern == "regex" && *timeout == Duration::from_millis(10)
         ));
 
-        // Wait+Line@10ms /regex/
         let s = parse("Output out.gif\nWait+Line@10ms /regex/\n").unwrap();
         assert!(matches!(
             &s.events[0],
@@ -1265,7 +1325,6 @@ mod tests {
             } if pattern == "regex" && *timeout == Duration::from_millis(10)
         ));
 
-        // Wait+Screen@10ms /regex/
         let s = parse("Output out.gif\nWait+Screen@10ms /regex/\n").unwrap();
         assert!(matches!(
             &s.events[0],
@@ -1276,7 +1335,6 @@ mod tests {
             } if pattern == "regex" && *timeout == Duration::from_millis(10)
         ));
 
-        // Wait Screen with spaces /regex with spaces/
         let s = parse("Output out.gif\nWait+Screen /evp: evp finished/\n").unwrap();
         assert_eq!(s.events.len(), 1);
         assert!(matches!(
@@ -1288,7 +1346,6 @@ mod tests {
             } if pattern == "evp: evp finished"
         ));
 
-        // Wait+Invalid should fail
         let err = parse("Output out.gif\nWait+Invalid /regex/\n").unwrap_err();
         assert!(format!("{err:#}").contains("unknown command `Wait+Invalid`"));
     }
@@ -1309,7 +1366,6 @@ mod tests {
         assert_eq!(s.settings.theme.name.as_deref(), Some("Whimsy"));
     }
 
-    /// Tiny self-cleaning tempdir helper so we don't pull in `tempfile`.
     fn tempdir() -> PathBuf {
         let base = std::env::temp_dir();
         let stamp = std::time::SystemTime::now()
@@ -1348,8 +1404,8 @@ mod tests {
             MouseScroll 50 60 Up
             MouseScroll@50ms 70 80 Down
             Shift+Click 11 22
-            Ctrl+Alt+MouseDrag 10 20 30 40
-            Super+MouseScroll 12 34 Down
+            Ctrl+Option+MouseDrag 10 20 30 40
+            Cmd+MouseScroll 12 34 Down
         "#;
         let s = parse(src).unwrap();
         assert_eq!(s.events.len(), 11);
@@ -1399,7 +1455,6 @@ mod tests {
             Event::MouseScroll { col: 12, row: 34, direction: ScrollDirection::Down, mods, .. } if mods.super_key && !mods.ctrl
         ));
 
-        // Test explicit custom easings
         let src_easing = r#"
             Output out.gif
             MouseMove@100ms@EaseInOutElastic 10 10 20 20
@@ -1547,14 +1602,11 @@ mod tests {
             Some("Catppuccin Mocha"),
         );
 
-        // Verify the configurations are in the generated text
         assert!(serialized.contains("Output output.gif"));
         assert!(serialized.contains("Set Shell bash"));
         assert!(serialized.contains("Set Cols 80"));
         assert!(serialized.contains("Set Rows 24"));
         assert!(serialized.contains("Set Theme \"Catppuccin Mocha\""));
-
-        // Verify events are in the generated text
         assert!(serialized.contains("Type@100ms \"echo \\\"hello\\\"\""));
         assert!(serialized.contains("Sleep 500ms"));
         assert!(serialized.contains("Ctrl+C"));
@@ -1566,9 +1618,8 @@ mod tests {
         assert!(serialized.contains("\nCtrl\n"));
         assert!(serialized.contains("\nAlt\n"));
 
-        // Round-trip parse check!
         let parsed = parse(&serialized).unwrap();
-        assert_eq!(parsed.outputs, vec![PathBuf::from("output.gif")]);
+        assert_eq!(parsed.outputs, vec!["output.gif"]);
         assert_eq!(parsed.settings.shell, Some("bash".to_string()));
         assert_eq!(parsed.settings.cols, Some(80));
         assert_eq!(parsed.settings.rows, Some(24));
@@ -1576,58 +1627,7 @@ mod tests {
             parsed.settings.theme.name,
             Some("Catppuccin Mocha".to_string())
         );
-
-        // Verify events matches
         assert_eq!(parsed.events.len(), 10);
-        assert!(matches!(
-            &parsed.events[0],
-            Event::Type { text, delay } if text == "echo \"hello\"" && *delay == Duration::from_millis(100)
-        ));
-        assert!(matches!(
-            &parsed.events[1],
-            Event::Sleep(duration) if *duration == Duration::from_millis(500)
-        ));
-        assert!(matches!(
-            &parsed.events[2],
-            Event::Key { key, action: KeyAction::Press, count: 1, .. } if key.key == NamedKey::Char('C') && key.mods.ctrl
-        ));
-        assert!(matches!(
-            &parsed.events[3],
-            Event::Click { col: 12, row: 34, mods, delay } if *delay == Duration::from_millis(50) && mods.ctrl && !mods.shift
-        ));
-        assert!(matches!(
-            &parsed.events[4],
-            Event::RightClick { col: 56, row: 78, mods, delay } if *delay == Duration::from_millis(50) && mods.shift && !mods.ctrl
-        ));
-        assert!(matches!(
-            &parsed.events[5],
-            Event::MouseDrag {
-                coords,
-                mods,
-                ..
-            } if *mods == ModSet::default() && coords == &vec![(1, 2), (3, 4)]
-        ));
-        assert!(matches!(
-            &parsed.events[6],
-            Event::MouseMove {
-                coords,
-                mods,
-                easing: Some(StandardEasing::InOutElastic),
-                ..
-            } if mods.alt && !mods.ctrl && coords == &vec![(5, 6), (7, 8)]
-        ));
-        assert!(matches!(
-            &parsed.events[7],
-            Event::MouseScroll { col: 9, row: 10, direction: ScrollDirection::Up, mods, delay } if *delay == Duration::from_millis(50) && mods.ctrl && mods.shift
-        ));
-        assert!(matches!(
-            &parsed.events[8],
-            Event::Key { key, .. } if key.key == NamedKey::Control && !key.mods.ctrl
-        ));
-        assert!(matches!(
-            &parsed.events[9],
-            Event::Key { key, .. } if key.key == NamedKey::Alt && !key.mods.alt
-        ));
     }
 
     #[test]

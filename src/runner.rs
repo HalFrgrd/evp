@@ -3,17 +3,12 @@
 //!
 //! ## Threading model
 //!
-//! - **Main thread**: owns the [`Terminal`], the PTY and the [`KeyTranslator`].
-//!   It drains the PTY into the terminal each iteration, executes the next
-//!   scripted event when its scheduled time arrives, and grabs a screen
-//!   snapshot at every framerate tick.
-//! - **Raw-frame consumer threads**: optionally receive the same dense raw
-//!   frames directly from the runner.
-//!
-//! Time is computed up‑front: each event in the parsed script gets an
-//! absolute deadline. The loop sleeps until the next interesting deadline
-//! (event or frame) using `poll(2)` on the PTY fd so any incoming output
-//! also wakes us early.
+//! - **Main thread**: owns the [`Terminal`], the PTY and the [`KeyTranslator`] /
+//!   [`MouseTranslator`]. It drains the PTY into the terminal each iteration,
+//!   executes the next scripted event when its scheduled time arrives, and
+//!   grabs a screen snapshot at every framerate tick.
+//! - **Raw-frame consumer threads**: optionally receive dense raw frames
+//!   directly from the runner via bounded non-blocking channels.
 
 use easing_function::easings::StandardEasing;
 use std::path::PathBuf;
@@ -22,27 +17,28 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Sender, TrySendError};
 use libghostty_vt::{
-    Terminal,
+    Error as GhosttyError, Terminal,
     color::Rgb,
     effect,
     key::KittyKeyFlags,
+    mode::Mode,
     point::{Coordinate, Point},
     render::{CellIterator, RenderState, RowIterator},
+    screen::CellWide,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use regex::Regex;
 use tracing::{debug, info, trace, warn};
-
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
     FrameStyle,
-    keys::KeyTranslator,
+    keys::{KeyTranslator, MouseEncodeRequest, MouseTranslator},
     pty::{Pty, PtyError, PtySize},
-    recording::{CellSnap, RawFrame, style_flags},
+    recording::{CellSnap, MouseState, RawFrame, style_flags},
     render_common::ViewportConfig,
     render_gif::measure_cell_px,
-    script::{Event, KeyAction, NamedKey, Script, Settings, WaitScope},
+    script::{Event, KeyAction, ModSet, MouseAction, MouseButton, NamedKey, Script, Settings, WaitScope},
 };
 
 /// Shared libghostty-vt effect handler that forwards PTY write-backs and logs
@@ -72,6 +68,30 @@ impl effect::OnTitleChanged for TerminalEffectHandler {
     }
 }
 
+/// Initialize a `libghostty-vt` [`Terminal`] with standard scrollback, pixel
+/// metrics, PTY effect callbacks, theme, and an initial [`TerminalStateTracker`].
+pub(crate) fn init_terminal(
+    cols: u16,
+    rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
+    pty_clone: Pty,
+    theme: &crate::Theme,
+) -> Result<(Terminal<'static>, TerminalStateTracker)> {
+    let mut terminal = Terminal::new(cols, rows)?;
+    terminal.set_scrollback_max_lines(1000)?;
+    terminal.resize(cols, rows, cell_width_px, cell_height_px)?;
+    terminal
+        .register_effects(TerminalEffectHandler::new(pty_clone))?
+        .with_on_pty_write()?
+        .with_on_title_changed()?;
+
+    let mut state_tracker = TerminalStateTracker::new();
+    state_tracker.update_and_log(&terminal);
+    apply_theme(&mut terminal, theme)?;
+    Ok((terminal, state_tracker))
+}
+
 /// Output of [`crate::run_and_return_recording`].
 pub struct RunOutput {
     pub recording: crate::recording::Recording,
@@ -79,29 +99,17 @@ pub struct RunOutput {
     pub stats: RunStats,
 }
 
-/// Pipeline-health counters captured by a single run. All fields are
-/// monotonic counters or high-water marks; none of them affect the
-/// recording itself.
+/// Pipeline-health counters captured by a single run.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RunStats {
-    /// Number of frames the runner intended to capture (one per frame
-    /// deadline, including any that were ultimately dropped).
     pub expected_frames: u64,
-    /// Number of frames captured by the runner.
     pub captured_frames: u64,
-    /// Number of raw-frame consumer channels attached to the run.
     pub raw_frame_consumer_count: usize,
-    /// Highest observed `len()` of any runner → raw-frame consumer queue.
-    /// Zero when no consumer was attached.
     pub max_raw_frame_consumer_queue_len: usize,
-    /// Number of frames the runner couldn't forward to raw-frame consumers
-    /// because consumer queues were full.
     pub raw_frame_consumer_dropped_frames: u64,
 }
 
 impl RunStats {
-    /// Fraction of expected frames that were not captured. Returns 0.0 when no
-    /// frames were expected.
     pub fn missed_capture_fraction(&self) -> f64 {
         if self.expected_frames == 0 {
             0.0
@@ -111,8 +119,6 @@ impl RunStats {
         }
     }
 
-    /// Fraction of raw-frame consumer sends that were dropped. Returns 0.0 when
-    /// no consumer frames were expected.
     pub fn dropped_consumer_fraction(&self) -> f64 {
         let expected_consumer_frames = self.expected_frames * self.raw_frame_consumer_count as u64;
         if expected_consumer_frames == 0 {
@@ -123,23 +129,7 @@ impl RunStats {
     }
 }
 
-/// Total run options derived from the parsed script and CLI overrides.
-pub struct RunOptions {
-    /// Cell grid size used for the terminal. Derived from
-    /// `Settings::{cols, rows}` if set, else from `width/height/font_size`.
-    pub cols: u16,
-    pub rows: u16,
-    /// Per‑cell pixel size used by the GIF renderer (also reported to
-    /// libghostty so that pixel‑based queries don't divide by zero).
-    pub cell_w_px: u32,
-    pub cell_h_px: u32,
-    pub frame_style: FrameStyle,
-}
-
 pub fn derive_options(s: &Settings) -> ViewportConfig {
-    // Measure cell dimensions from the actual font using the same CSS
-    // em-square semantics as the GIF/SVG renderers, so the cols/rows we
-    // report to libghostty match the grid the renderer will draw.
     let (cell_w_px, cell_h_px, char_height_px, ascent_px) = measure_cell_px(
         s.font_family.as_deref(),
         s.font_size,
@@ -171,14 +161,14 @@ pub fn derive_options(s: &Settings) -> ViewportConfig {
         });
     let cols = s
         .cols
-        .unwrap_or_else(|| (inner_w / cell_w_px).max(2) as u16);
+        .unwrap_or_else(|| (inner_w / cell_w_px.max(1)).max(2) as u16);
     let rows = s
         .rows
-        .unwrap_or_else(|| (inner_h / cell_h_px).max(2) as u16);
+        .unwrap_or_else(|| (inner_h / cell_h_px.max(1)).max(2) as u16);
     ViewportConfig::new(
         cols,
         rows,
-        s.framerate,
+        s.framerate.max(1),
         cell_w_px,
         cell_h_px,
         frame_style,
@@ -197,59 +187,47 @@ pub struct MouseSegment {
     pub start_row: f32,
     pub end_col: f32,
     pub end_row: f32,
-    pub state: crate::recording::MouseState,
-    pub easing: Option<StandardEasing>,
+    pub state: MouseState,
 }
 
 pub(crate) fn resolve_mouse_position(
-    recorded_at: Duration,
+    timeline_at: Duration,
     segments: &[MouseSegment],
-) -> Option<(f32, f32, crate::recording::MouseState)> {
+) -> Option<(f32, f32, MouseState)> {
     if segments.is_empty() {
         return None;
     }
 
     let active = segments
         .iter()
-        .find(|s| s.start_time <= recorded_at && recorded_at <= s.end_time);
+        .find(|s| s.start_time <= timeline_at && timeline_at <= s.end_time);
     if let Some(s) = active {
         let duration = s.end_time.saturating_sub(s.start_time);
-        if duration == Duration::ZERO {
+        if duration.is_zero() {
             return Some((s.end_col, s.end_row, s.state));
         }
-        let elapsed = recorded_at.saturating_sub(s.start_time);
-        let f = elapsed.as_secs_f32() / duration.as_secs_f32();
-        let f = f.clamp(0.0, 1.0);
-
-        use easing_function::Easing;
-        let easing = s.easing.unwrap_or(StandardEasing::InOutCubic);
-        let f_eased = easing.ease(f);
-
-        let col = s.start_col + f_eased * (s.end_col - s.start_col);
-        let row = s.start_row + f_eased * (s.end_row - s.start_row);
-
+        let elapsed = timeline_at.saturating_sub(s.start_time);
+        let f = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        let col = s.start_col + f * (s.end_col - s.start_col);
+        let row = s.start_row + f * (s.end_row - s.start_row);
         Some((col, row, s.state))
     } else {
         let last_before = segments
             .iter()
-            .filter(|s| s.end_time <= recorded_at)
+            .filter(|s| s.end_time <= timeline_at)
             .max_by_key(|s| s.end_time);
         if let Some(s) = last_before {
-            if recorded_at.saturating_sub(s.end_time) > Duration::from_secs(3) {
+            if timeline_at.saturating_sub(s.end_time) > Duration::from_secs(3) {
                 None
             } else {
-                Some((s.end_col, s.end_row, crate::recording::MouseState::Moving))
+                Some((s.end_col, s.end_row, MouseState::Moving))
             }
         } else {
             let first = &segments[0];
-            if first.start_time.saturating_sub(recorded_at) > Duration::from_secs(3) {
+            if first.start_time.saturating_sub(timeline_at) > Duration::from_secs(3) {
                 None
             } else {
-                Some((
-                    first.start_col,
-                    first.start_row,
-                    crate::recording::MouseState::Moving,
-                ))
+                Some((first.start_col, first.start_row, MouseState::Moving))
             }
         }
     }
@@ -261,9 +239,6 @@ pub fn run(script: &Script) -> Result<RunStats> {
 }
 
 /// Run the script and optionally mirror dense raw frames into a raw-frame consumer.
-///
-/// The consumer is attached directly to the terminal-driving thread. Sends are
-/// non-blocking, so a slow consumer cannot stall the PTY loop.
 pub fn run_with_raw_frame_consumer(
     script: &Script,
     raw_frame_consumer: Option<Sender<RawFrame>>,
@@ -272,9 +247,6 @@ pub fn run_with_raw_frame_consumer(
 }
 
 /// Run the script and mirror dense raw frames into zero or more raw-frame consumers.
-///
-/// Each consumer receives frames directly from the terminal-driving thread via
-/// `try_send`; full or disconnected consumer queues do not block capture.
 pub fn run_with_raw_frame_consumers(
     script: &Script,
     raw_frame_consumers: Vec<Sender<RawFrame>>,
@@ -291,8 +263,12 @@ pub fn run_with_raw_frame_consumers(
     let pty_size = PtySize {
         cols: opts.cols,
         rows: opts.rows,
-        px_w: (opts.cols as u32 * opts.cell_width_px) as u16,
-        px_h: (opts.rows as u32 * opts.cell_height_px) as u16,
+        px_w: u32::from(opts.cols)
+            .saturating_mul(opts.cell_width_px)
+            .min(u32::from(u16::MAX)) as u16,
+        px_h: u32::from(opts.rows)
+            .saturating_mul(opts.cell_height_px)
+            .min(u32::from(u16::MAX)) as u16,
     };
 
     info!(cols = opts.cols, rows = opts.rows, "spawning pty");
@@ -304,50 +280,26 @@ pub fn run_with_raw_frame_consumers(
     )
     .context("spawning pty")?;
 
-    let mut terminal = Terminal::new(opts.cols, opts.rows)?;
-    terminal.set_scrollback_max_lines(1000)?;
-    terminal.resize(
+    let (mut terminal, mut state_tracker) = init_terminal(
         opts.cols,
         opts.rows,
         opts.cell_width_px,
         opts.cell_height_px,
+        pty.try_clone()?,
+        &script.settings.theme,
     )?;
-    // Programs query terminal capabilities at startup. Without this hook,
-    // those queries are dropped and applications such as vim/tmux can hang
-    // waiting for a response.
-    terminal
-        .register_effects(TerminalEffectHandler::new(pty.try_clone()?))?
-        .with_on_pty_write()?
-        .with_on_title_changed()?;
-
-    let mut osc_22_parser = Osc22Parser::new();
-    let mut state_tracker = TerminalStateTracker::new();
-    state_tracker.update_and_log(&terminal);
-
-    apply_theme(&mut terminal, &script.settings.theme)?;
 
     let mut translator = KeyTranslator::new()?;
+    let mut mouse_translator = MouseTranslator::new()?;
 
-    let (timeline, mouse_segments, timeline_end) = build_timeline(&script.events, &script.settings);
+    let (mut timeline, mut mouse_segments, timeline_end) =
+        build_timeline(&script.events, &script.settings);
 
-    // The recording continues for one full frame interval after the last
-    // event so the final state is always captured.
-    let frame_interval = Duration::from_secs_f64(1.0 / script.settings.framerate as f64);
-    // `total_duration` is mutable: it is extended when a `Wait` takes
-    // longer than the pre-computed timeline so the recording window always
-    // covers the full elapsed time plus the post-Wait tail.
+    let fps = script.settings.framerate.max(1);
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
     let mut total_duration = timeline_end + frame_interval * 4;
+    let mut expected_total = timeline_end;
 
-    // Expected wall-clock duration assuming `Wait` events resolve
-    // instantly (i.e. just the sum of `Sleep` + typing/key delays).
-    // This is the final timeline cursor from `build_timeline`, so it
-    // includes trailing `Sleep` even when no event follows it. `Wait`
-    // does not advance the cursor. Used by the decile-progress log lines
-    // below so users can eyeball "we're 30 % through, ~12 s expected
-    // total" while a tape is rendering.
-    let expected_total = timeline_end;
-
-    // Snapshot scratch state.
     let mut render_state = RenderState::new()?;
     let mut row_it = RowIterator::new()?;
     let mut cell_it = CellIterator::new()?;
@@ -361,23 +313,15 @@ pub fn run_with_raw_frame_consumers(
     let mut clipboard = String::new();
     let mut pending_screenshots: Vec<PathBuf> = Vec::new();
 
-    // Cursor-blink state: track when the cursor last changed screen position
-    // so we can suppress blinking while (and briefly after) it is moving.
-    // `None` = first frame not yet seen; `Some(None)` = cursor was hidden;
-    // `Some(Some(pos))` = cursor was visible at `pos`.
     let mut last_cursor_moved_at: Option<Duration> = None;
     let mut prev_cursor_pos: Option<(u16, u16)> = None;
-
-    // Wait‑for state. When we're inside a `Wait`, all later events stall
-    // until the regex matches or the timeout elapses.
     let mut wait_state: Option<WaitState> = None;
+
     let mut expected_frames: u64 = 0;
     let mut captured_frames: u64 = 0;
     let mut max_raw_frame_consumer_queue_len: usize = 0;
     let mut raw_frame_consumer_dropped_frames: u64 = 0;
 
-    // Decile progress tracking based on elapsed wall-clock time vs expected
-    // timeline duration. We emit once when elapsed crosses each 10 % bucket.
     let total_actions = timeline.len();
     let mut next_decile: u32 = 10;
     info!(
@@ -386,15 +330,8 @@ pub fn run_with_raw_frame_consumers(
     );
 
     loop {
-        // 1. Drain everything currently available from the PTY.
-        let mut pty_data_handler = |data: &[u8]| {
-            for &b in data {
-                osc_22_parser.feed(b, |shape| {
-                    info!("Program changed mouse pointer shape to: {:?}", shape);
-                });
-            }
-        };
-        match pty.drain_into(&mut terminal, &mut pty_data_handler) {
+        // 1. Drain available PTY output.
+        match pty.drain_into(&mut terminal) {
             Ok(()) => {}
             Err(PtyError::EndOfStream) => {
                 debug!("pty closed");
@@ -407,18 +344,34 @@ pub fn run_with_raw_frame_consumers(
 
         let now = start.elapsed();
 
-        // 2. Resolve waits.
+        // 2. Resolve waits and shift all subsequent scheduled events & mouse segments
+        //    by the actual wait duration so post-Wait sleeps/typing preserve timing.
         if let Some(w) = &wait_state {
-            if matches_wait(&terminal, w)? {
-                // Extend the recording window by however long the Wait
-                // actually took. Without this, `total_duration` (computed
-                // before the run) would be in the past and the loop would
-                // exit before the post-Wait tail (e.g. a `Sleep`) is shown.
-                total_duration += now.saturating_sub(w.started_at);
-                wait_state = None;
+            let resolved = if matches_wait(&terminal, w)? {
+                true
             } else if now >= w.deadline {
                 warn!(pattern = %w.pattern, "wait timed out");
-                total_duration += now.saturating_sub(w.started_at);
+                true
+            } else {
+                false
+            };
+
+            if resolved {
+                let elapsed_wait = now.saturating_sub(w.started_at);
+                let wait_origin = w.started_at;
+                total_duration += elapsed_wait;
+                expected_total += elapsed_wait;
+                for scheduled in &mut timeline[event_idx..] {
+                    scheduled.at += elapsed_wait;
+                }
+                for seg in &mut mouse_segments {
+                    if seg.end_time >= wait_origin {
+                        if seg.start_time >= wait_origin {
+                            seg.start_time += elapsed_wait;
+                        }
+                        seg.end_time += elapsed_wait;
+                    }
+                }
                 wait_state = None;
             }
         }
@@ -445,7 +398,6 @@ pub fn run_with_raw_frame_consumers(
             };
 
             if process_event {
-                // Execute event
                 let scheduled = &timeline[event_idx];
                 event_idx += 1;
                 trace!(
@@ -457,29 +409,30 @@ pub fn run_with_raw_frame_consumers(
                 );
 
                 let was_hidden = hidden;
-                execute_event(
-                    &scheduled.event,
-                    &pty,
-                    &mut translator,
-                    &terminal,
-                    &opts,
-                    &mut hidden,
-                    &mut wait_state,
-                    &mut clipboard,
-                    &mut pending_screenshots,
+                let mut ctx = ExecuteContext {
+                    pty: &pty,
+                    translator: &mut translator,
+                    mouse_translator: &mut mouse_translator,
+                    terminal: &terminal,
+                    opts: &opts,
+                    hidden: &mut hidden,
+                    wait_state: &mut wait_state,
+                    clipboard: &mut clipboard,
+                    pending_screenshots: &mut pending_screenshots,
                     start,
-                )?;
+                };
+                execute_event(&scheduled.event, &mut ctx)?;
 
                 if !was_hidden && hidden {
                     hidden_started_at = Some(now);
                 }
-                if was_hidden && !hidden {
-                    if let Some(hidden_start) = hidden_started_at.take() {
-                        skipped_recording_time += now.saturating_sub(hidden_start);
-                    }
+                if was_hidden
+                    && !hidden
+                    && let Some(hidden_start) = hidden_started_at.take()
+                {
+                    skipped_recording_time += now.saturating_sub(hidden_start);
                 }
             } else {
-                // Capture frame
                 if !hidden || !pending_screenshots.is_empty() {
                     let recorded_at = next_frame_at.saturating_sub(skipped_recording_time);
                     let (mut frame, _raw_cursor_pos) = capture(
@@ -495,7 +448,9 @@ pub fn run_with_raw_frame_consumers(
                         &mut prev_cursor_pos,
                         script.settings.theme.cursor_accent_rgb().ok().flatten(),
                     )?;
-                    frame.mouse_cursor = resolve_mouse_position(recorded_at, &mouse_segments);
+                    // Query mouse segments using timeline time (`next_frame_at`) so
+                    // `Hide`/`Show` skipped time never desynchronizes mouse overlays.
+                    frame.mouse_cursor = resolve_mouse_position(next_frame_at, &mouse_segments);
                     if !pending_screenshots.is_empty() {
                         let shots = std::mem::take(&mut pending_screenshots);
                         for path in shots {
@@ -526,13 +481,11 @@ pub fn run_with_raw_frame_consumers(
             }
         }
 
-        // 3b. Decile progress logging. Emits one info line each time
-        //     elapsed wall-clock crosses a multiple of 10 % of expected
-        //     wall-clock duration.
+        // 3b. Decile progress logging.
         let expected_secs = expected_total.as_secs_f64();
         if expected_secs > 0.0 {
             let elapsed_pct = (now.as_secs_f64() * 100.0) / expected_secs;
-            while next_decile <= 100 && elapsed_pct >= next_decile as f64 {
+            while next_decile <= 100 && elapsed_pct >= f64::from(next_decile) {
                 info!(
                     "progress {pct}% ({elapsed:.1}s/{expected:.1}s expected, actions {done}/{total})",
                     pct = next_decile,
@@ -550,8 +503,7 @@ pub fn run_with_raw_frame_consumers(
             break;
         }
 
-        // 6. Sleep until the next deadline, but wake up early if PTY data
-        //    arrives.
+        // 6. Sleep until the next deadline, waking early if PTY data arrives.
         let next_deadline = compute_next_deadline(
             now,
             wait_state.as_ref(),
@@ -561,11 +513,8 @@ pub fn run_with_raw_frame_consumers(
         );
         if next_deadline > now {
             let timeout_ms = (next_deadline - now).as_millis().min(1000) as u16;
-            let timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::ZERO);
-            let mut fds = [PollFd::new(
-                unsafe { borrow_fd(pty.fd()) },
-                PollFlags::POLLIN,
-            )];
+            let timeout = PollTimeout::from(timeout_ms);
+            let mut fds = [PollFd::new(pty.as_fd(), PollFlags::POLLIN)];
             let _ = poll(&mut fds, timeout);
         }
     }
@@ -601,9 +550,6 @@ pub fn run_with_raw_frame_consumers(
 // `Require` enforcement
 // ---------------------------------------------------------------------------
 
-/// Verify each `Require <prog>` directive resolves on `$PATH`. Bails with a
-/// clear, actionable error listing every program that's missing. Mirrors
-/// VHS's behaviour of failing fast before recording starts.
 fn enforce_require(required: &[String]) -> Result<()> {
     if required.is_empty() {
         return Ok(());
@@ -627,26 +573,33 @@ fn enforce_require(required: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn is_program_on_path(prog: &str, dirs: &[std::path::PathBuf]) -> bool {
-    // Treat anything containing a path separator as a literal path. Use
-    // `std::path::is_separator` so both `/` and `\` count on Windows.
     let candidate = std::path::Path::new(prog);
     if candidate.is_absolute() || prog.chars().any(std::path::is_separator) {
-        return std::fs::metadata(candidate).is_ok_and(|m| m.is_file());
+        return is_executable_file(candidate);
     }
-    for dir in dirs {
-        let p = dir.join(prog);
-        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
-            return true;
-        }
-    }
-    false
+    dirs.iter().any(|dir| is_executable_file(&dir.join(prog)))
 }
 
 pub fn apply_theme(terminal: &mut Terminal<'_>, theme: &crate::Theme) -> Result<()> {
-    // OSC 4 controls indexed palette entries, OSC 10/11/12 control
-    // foreground/background/cursor color. Using ST terminator keeps the
-    // sequences unambiguous for the VT parser.
     for (idx, rgb) in theme.palette_rgb()?.iter().enumerate() {
         let seq = format!(
             "\x1b]4;{idx};rgb:{:02x}/{:02x}/{:02x}\x1b\\",
@@ -705,7 +658,7 @@ pub(crate) fn build_timeline(
     let mut mouse_segments = Vec::new();
     let mut cursor = Duration::ZERO;
     let speed = settings.playback_speed.max(0.01);
-    let scale = |d: Duration| Duration::from_secs_f64(d.as_secs_f64() / speed as f64);
+    let scale = |d: Duration| Duration::from_secs_f64(d.as_secs_f64() / f64::from(speed));
 
     for ev in events {
         match ev {
@@ -756,40 +709,16 @@ pub(crate) fn build_timeline(
                 mods,
                 delay,
             } => {
-                let per = scale(*delay);
-                mouse_segments.push(MouseSegment {
-                    start_time: cursor,
-                    end_time: cursor + per,
-                    start_col: *col as f32,
-                    start_row: *row as f32,
-                    end_col: *col as f32,
-                    end_row: *row as f32,
-                    state: crate::recording::MouseState::Clicking,
-                    easing: None,
-                });
-                out.push(Scheduled {
-                    at: cursor,
-                    event: Event::MouseInput {
-                        action: crate::script::MouseAction::Press,
-                        button: Some(crate::script::MouseButton::Left),
-                        col: *col,
-                        row: *row,
-                        pixel_coords: None,
-                        mods: *mods,
-                    },
-                });
-                cursor += per;
-                out.push(Scheduled {
-                    at: cursor,
-                    event: Event::MouseInput {
-                        action: crate::script::MouseAction::Release,
-                        button: Some(crate::script::MouseButton::Left),
-                        col: *col,
-                        row: *row,
-                        pixel_coords: None,
-                        mods: *mods,
-                    },
-                });
+                schedule_click(
+                    &mut out,
+                    &mut mouse_segments,
+                    &mut cursor,
+                    MouseButton::Left,
+                    *col,
+                    *row,
+                    *mods,
+                    scale(*delay),
+                );
             }
             Event::RightClick {
                 col,
@@ -797,40 +726,16 @@ pub(crate) fn build_timeline(
                 mods,
                 delay,
             } => {
-                let per = scale(*delay);
-                mouse_segments.push(MouseSegment {
-                    start_time: cursor,
-                    end_time: cursor + per,
-                    start_col: *col as f32,
-                    start_row: *row as f32,
-                    end_col: *col as f32,
-                    end_row: *row as f32,
-                    state: crate::recording::MouseState::Clicking,
-                    easing: None,
-                });
-                out.push(Scheduled {
-                    at: cursor,
-                    event: Event::MouseInput {
-                        action: crate::script::MouseAction::Press,
-                        button: Some(crate::script::MouseButton::Right),
-                        col: *col,
-                        row: *row,
-                        pixel_coords: None,
-                        mods: *mods,
-                    },
-                });
-                cursor += per;
-                out.push(Scheduled {
-                    at: cursor,
-                    event: Event::MouseInput {
-                        action: crate::script::MouseAction::Release,
-                        button: Some(crate::script::MouseButton::Right),
-                        col: *col,
-                        row: *row,
-                        pixel_coords: None,
-                        mods: *mods,
-                    },
-                });
+                schedule_click(
+                    &mut out,
+                    &mut mouse_segments,
+                    &mut cursor,
+                    MouseButton::Right,
+                    *col,
+                    *row,
+                    *mods,
+                    scale(*delay),
+                );
             }
             Event::DoubleClick {
                 col,
@@ -839,51 +744,20 @@ pub(crate) fn build_timeline(
                 delay,
             } => {
                 let per = scale(*delay);
-                mouse_segments.push(MouseSegment {
-                    start_time: cursor,
-                    end_time: cursor + per,
-                    start_col: *col as f32,
-                    start_row: *row as f32,
-                    end_col: *col as f32,
-                    end_row: *row as f32,
-                    state: crate::recording::MouseState::Clicking,
-                    easing: None,
-                });
-                mouse_segments.push(MouseSegment {
-                    start_time: cursor + per,
-                    end_time: cursor + 2 * per,
-                    start_col: *col as f32,
-                    start_row: *row as f32,
-                    end_col: *col as f32,
-                    end_row: *row as f32,
-                    state: crate::recording::MouseState::Clicking,
-                    easing: None,
-                });
-                for _ in 0..2 {
-                    out.push(Scheduled {
-                        at: cursor,
-                        event: Event::MouseInput {
-                            action: crate::script::MouseAction::Press,
-                            button: Some(crate::script::MouseButton::Left),
-                            col: *col,
-                            row: *row,
-                            pixel_coords: None,
-                            mods: *mods,
-                        },
-                    });
-                    cursor += per;
-                    out.push(Scheduled {
-                        at: cursor,
-                        event: Event::MouseInput {
-                            action: crate::script::MouseAction::Release,
-                            button: Some(crate::script::MouseButton::Left),
-                            col: *col,
-                            row: *row,
-                            pixel_coords: None,
-                            mods: *mods,
-                        },
-                    });
-                    cursor += per;
+                for i in 0..2 {
+                    if i > 0 {
+                        cursor += per;
+                    }
+                    schedule_click(
+                        &mut out,
+                        &mut mouse_segments,
+                        &mut cursor,
+                        MouseButton::Left,
+                        *col,
+                        *row,
+                        *mods,
+                        per,
+                    );
                 }
             }
             Event::MouseScroll {
@@ -895,13 +769,23 @@ pub(crate) fn build_timeline(
             } => {
                 let per = scale(*delay);
                 let btn = match direction {
-                    crate::script::ScrollDirection::Up => crate::script::MouseButton::WheelUp,
-                    crate::script::ScrollDirection::Down => crate::script::MouseButton::WheelDown,
+                    crate::script::ScrollDirection::Up => MouseButton::WheelUp,
+                    crate::script::ScrollDirection::Down => MouseButton::WheelDown,
                 };
+                mouse_segments.push(MouseSegment {
+                    start_time: cursor,
+                    end_time: cursor + per,
+                    start_col: f32::from(*col),
+                    start_row: f32::from(*row),
+                    end_col: f32::from(*col),
+                    end_row: f32::from(*row),
+                    state: MouseState::Moving,
+                });
+                // Terminal mouse protocols emit only `Press` for scroll wheel ticks.
                 out.push(Scheduled {
                     at: cursor,
                     event: Event::MouseInput {
-                        action: crate::script::MouseAction::Press,
+                        action: MouseAction::Press,
                         button: Some(btn),
                         col: *col,
                         row: *row,
@@ -910,17 +794,6 @@ pub(crate) fn build_timeline(
                     },
                 });
                 cursor += per;
-                out.push(Scheduled {
-                    at: cursor,
-                    event: Event::MouseInput {
-                        action: crate::script::MouseAction::Release,
-                        button: Some(btn),
-                        col: *col,
-                        row: *row,
-                        pixel_coords: None,
-                        mods: *mods,
-                    },
-                });
             }
             Event::MouseDrag {
                 coords,
@@ -928,114 +801,18 @@ pub(crate) fn build_timeline(
                 delay,
                 easing,
             } => {
-                let per = scale(*delay);
-                let points = generate_spline_points_f32(coords);
-                if !points.is_empty() {
-                    let total_dist: f32 = coords
-                        .windows(2)
-                        .map(|w| {
-                            ((w[1].0 as f32 - w[0].0 as f32).powi(2)
-                                + (w[1].1 as f32 - w[0].1 as f32).powi(2))
-                            .sqrt()
-                        })
-                        .sum();
-                    let is_custom_delay = *delay != settings.typing_speed;
-                    let total_dur = if is_custom_delay {
-                        scale(*delay)
-                    } else {
-                        scale(*delay) * total_dist.ceil().max(1.0) as u32
-                    };
-                    let start_cursor = cursor;
-
-                    use easing_function::Easing;
-                    let ease_func = easing.unwrap_or(StandardEasing::InOutCubic);
-
-                    let mut times = Vec::with_capacity(points.len());
-                    for j in 0..points.len() {
-                        let f = j as f32 / (points.len() - 1) as f32;
-                        let f_eased = ease_func.ease(f);
-                        let t_offset = total_dur.mul_f32(f_eased);
-                        times.push(start_cursor + t_offset);
-                    }
-
-                    let (x0, y0) = points[0];
-                    let col0 = x0.round() as u16;
-                    let row0 = y0.round() as u16;
-                    out.push(Scheduled {
-                        at: start_cursor,
-                        event: Event::MouseInput {
-                            action: crate::script::MouseAction::Press,
-                            button: Some(crate::script::MouseButton::Left),
-                            col: col0,
-                            row: row0,
-                            pixel_coords: None,
-                            mods: *mods,
-                        },
-                    });
-
-                    for j in 0..points.len() - 1 {
-                        let (sx, sy) = points[j];
-                        let (ex, ey) = points[j + 1];
-                        mouse_segments.push(MouseSegment {
-                            start_time: times[j],
-                            end_time: times[j + 1],
-                            start_col: sx,
-                            start_row: sy,
-                            end_col: ex,
-                            end_row: ey,
-                            state: crate::recording::MouseState::Dragging,
-                            easing: None,
-                        });
-                    }
-
-                    let t_last = *times.last().unwrap();
-                    let (x_last, y_last) = *points.last().unwrap();
-                    mouse_segments.push(MouseSegment {
-                        start_time: t_last,
-                        end_time: t_last + per,
-                        start_col: x_last,
-                        start_row: y_last,
-                        end_col: x_last,
-                        end_row: y_last,
-                        state: crate::recording::MouseState::Clicking,
-                        easing: None,
-                    });
-
-                    let mut last_scheduled_cell = (col0, row0);
-                    for (j, &(x, y)) in points.iter().enumerate().skip(1) {
-                        let col = x.round() as u16;
-                        let row = y.round() as u16;
-                        if (col, row) != last_scheduled_cell {
-                            out.push(Scheduled {
-                                at: times[j],
-                                event: Event::MouseInput {
-                                    action: crate::script::MouseAction::Motion,
-                                    button: Some(crate::script::MouseButton::Left),
-                                    col,
-                                    row,
-                                    pixel_coords: None,
-                                    mods: *mods,
-                                },
-                            });
-                            last_scheduled_cell = (col, row);
-                        }
-                    }
-
-                    cursor = t_last + per;
-                    let final_col = x_last.round() as u16;
-                    let final_row = y_last.round() as u16;
-                    out.push(Scheduled {
-                        at: cursor,
-                        event: Event::MouseInput {
-                            action: crate::script::MouseAction::Release,
-                            button: Some(crate::script::MouseButton::Left),
-                            col: final_col,
-                            row: final_row,
-                            pixel_coords: None,
-                            mods: *mods,
-                        },
-                    });
-                }
+                schedule_mouse_path(
+                    &mut out,
+                    &mut mouse_segments,
+                    &mut cursor,
+                    coords,
+                    *mods,
+                    *delay,
+                    *easing,
+                    true,
+                    settings,
+                    &scale,
+                );
             }
             Event::MouseMove {
                 coords,
@@ -1043,87 +820,18 @@ pub(crate) fn build_timeline(
                 delay,
                 easing,
             } => {
-                let points = generate_spline_points_f32(coords);
-                if !points.is_empty() {
-                    let total_dist: f32 = coords
-                        .windows(2)
-                        .map(|w| {
-                            ((w[1].0 as f32 - w[0].0 as f32).powi(2)
-                                + (w[1].1 as f32 - w[0].1 as f32).powi(2))
-                            .sqrt()
-                        })
-                        .sum();
-                    let is_custom_delay = *delay != settings.typing_speed;
-                    let total_dur = if is_custom_delay {
-                        scale(*delay)
-                    } else {
-                        scale(*delay) * total_dist.ceil().max(1.0) as u32
-                    };
-                    let start_cursor = cursor;
-
-                    use easing_function::Easing;
-                    let ease_func = easing.unwrap_or(StandardEasing::InOutCubic);
-
-                    let mut times = Vec::with_capacity(points.len());
-                    for j in 0..points.len() {
-                        let f = j as f32 / (points.len() - 1) as f32;
-                        let f_eased = ease_func.ease(f);
-                        let t_offset = total_dur.mul_f32(f_eased);
-                        times.push(start_cursor + t_offset);
-                    }
-
-                    let (x0, y0) = points[0];
-                    let col0 = x0.round() as u16;
-                    let row0 = y0.round() as u16;
-                    out.push(Scheduled {
-                        at: start_cursor,
-                        event: Event::MouseInput {
-                            action: crate::script::MouseAction::Motion,
-                            button: None,
-                            col: col0,
-                            row: row0,
-                            pixel_coords: None,
-                            mods: *mods,
-                        },
-                    });
-
-                    for j in 0..points.len() - 1 {
-                        let (sx, sy) = points[j];
-                        let (ex, ey) = points[j + 1];
-                        mouse_segments.push(MouseSegment {
-                            start_time: times[j],
-                            end_time: times[j + 1],
-                            start_col: sx,
-                            start_row: sy,
-                            end_col: ex,
-                            end_row: ey,
-                            state: crate::recording::MouseState::Moving,
-                            easing: None,
-                        });
-                    }
-
-                    let mut last_scheduled_cell = (col0, row0);
-                    for (j, &(x, y)) in points.iter().enumerate().skip(1) {
-                        let col = x.round() as u16;
-                        let row = y.round() as u16;
-                        if (col, row) != last_scheduled_cell {
-                            out.push(Scheduled {
-                                at: times[j],
-                                event: Event::MouseInput {
-                                    action: crate::script::MouseAction::Motion,
-                                    button: None,
-                                    col,
-                                    row,
-                                    pixel_coords: None,
-                                    mods: *mods,
-                                },
-                            });
-                            last_scheduled_cell = (col, row);
-                        }
-                    }
-
-                    cursor = *times.last().unwrap();
-                }
+                schedule_mouse_path(
+                    &mut out,
+                    &mut mouse_segments,
+                    &mut cursor,
+                    coords,
+                    *mods,
+                    *delay,
+                    *easing,
+                    false,
+                    settings,
+                    &scale,
+                );
             }
             Event::MouseInput { .. }
             | Event::Wait { .. }
@@ -1140,35 +848,249 @@ pub(crate) fn build_timeline(
     (out, mouse_segments, cursor)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn schedule_click(
+    out: &mut Vec<Scheduled>,
+    mouse_segments: &mut Vec<MouseSegment>,
+    cursor: &mut Duration,
+    button: MouseButton,
+    col: u16,
+    row: u16,
+    mods: ModSet,
+    per: Duration,
+) {
+    mouse_segments.push(MouseSegment {
+        start_time: *cursor,
+        end_time: *cursor + per,
+        start_col: f32::from(col),
+        start_row: f32::from(row),
+        end_col: f32::from(col),
+        end_row: f32::from(row),
+        state: MouseState::Clicking,
+    });
+    out.push(Scheduled {
+        at: *cursor,
+        event: Event::MouseInput {
+            action: MouseAction::Press,
+            button: Some(button),
+            col,
+            row,
+            pixel_coords: None,
+            mods,
+        },
+    });
+    *cursor += per;
+    out.push(Scheduled {
+        at: *cursor,
+        event: Event::MouseInput {
+            action: MouseAction::Release,
+            button: Some(button),
+            col,
+            row,
+            pixel_coords: None,
+            mods,
+        },
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_mouse_path(
+    out: &mut Vec<Scheduled>,
+    mouse_segments: &mut Vec<MouseSegment>,
+    cursor: &mut Duration,
+    coords: &[(u16, u16)],
+    mods: ModSet,
+    delay: Duration,
+    easing: Option<StandardEasing>,
+    is_drag: bool,
+    settings: &Settings,
+    scale: &impl Fn(Duration) -> Duration,
+) {
+    let spline = generate_spline_points_f32(coords);
+    if spline.is_empty() {
+        return;
+    }
+
+    let total_dist: f32 = coords
+        .windows(2)
+        .map(|w| {
+            ((f32::from(w[1].0) - f32::from(w[0].0)).powi(2)
+                + (f32::from(w[1].1) - f32::from(w[0].1)).powi(2))
+            .sqrt()
+        })
+        .sum();
+    let per = scale(delay);
+    let is_custom_delay = delay != settings.typing_speed;
+    let total_dur = if is_custom_delay {
+        per
+    } else {
+        per * total_dist.ceil().max(1.0) as u32
+    };
+    let start_cursor = *cursor;
+
+    // Build cumulative arc-length table along `spline` so we can sample
+    // uniformly in monotonic *time* `t ∈ [0, 1]` and evaluate `u = ease(t)`.
+    // Sampling in time prevents `Duration::mul_f32` panics on negative
+    // overshooting easings (`InBack`, `InOutElastic`) and ensures timestamps
+    // are strictly non-decreasing.
+    let mut cum_len = Vec::with_capacity(spline.len());
+    cum_len.push(0.0f32);
+    for w in spline.windows(2) {
+        let seg_len = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        cum_len.push(cum_len.last().copied().unwrap_or(0.0) + seg_len);
+    }
+    let arc_total = cum_len.last().copied().unwrap_or(0.0);
+
+    let sample_at = |u_raw: f32| -> (f32, f32) {
+        let u = u_raw.clamp(0.0, 1.0);
+        if arc_total <= f32::EPSILON || spline.len() == 1 {
+            return spline[0];
+        }
+        let target = u * arc_total;
+        let idx = cum_len
+            .partition_point(|&d| d < target)
+            .clamp(1, spline.len() - 1);
+        let d0 = cum_len[idx - 1];
+        let d1 = cum_len[idx];
+        let frac = if (d1 - d0) > f32::EPSILON {
+            ((target - d0) / (d1 - d0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (x0, y0) = spline[idx - 1];
+        let (x1, y1) = spline[idx];
+        ((x0 + frac * (x1 - x0)).max(0.0), (y0 + frac * (y1 - y0)).max(0.0))
+    };
+
+    use easing_function::Easing;
+    let ease_func = easing.unwrap_or(StandardEasing::InOutCubic);
+    let steps = spline.len().saturating_sub(1).max(1);
+
+    let mut samples = Vec::with_capacity(steps + 1);
+    for step in 0..=steps {
+        let t = step as f32 / steps as f32;
+        let at = start_cursor + total_dur.mul_f32(t);
+        let pos = sample_at(ease_func.ease(t));
+        samples.push((at, pos));
+    }
+
+    let (x0, y0) = samples[0].1;
+    let col0 = x0.round() as u16;
+    let row0 = y0.round() as u16;
+    let button = if is_drag {
+        Some(MouseButton::Left)
+    } else {
+        None
+    };
+
+    out.push(Scheduled {
+        at: start_cursor,
+        event: Event::MouseInput {
+            action: if is_drag {
+                MouseAction::Press
+            } else {
+                MouseAction::Motion
+            },
+            button,
+            col: col0,
+            row: row0,
+            pixel_coords: None,
+            mods,
+        },
+    });
+
+    let seg_state = if is_drag {
+        MouseState::Dragging
+    } else {
+        MouseState::Moving
+    };
+    for w in samples.windows(2) {
+        mouse_segments.push(MouseSegment {
+            start_time: w[0].0,
+            end_time: w[1].0,
+            start_col: w[0].1.0,
+            start_row: w[0].1.1,
+            end_col: w[1].1.0,
+            end_row: w[1].1.1,
+            state: seg_state,
+        });
+    }
+
+    let mut last_scheduled_cell = (col0, row0);
+    for &(at, (x, y)) in samples.iter().skip(1) {
+        let col = x.round() as u16;
+        let row = y.round() as u16;
+        if (col, row) != last_scheduled_cell {
+            out.push(Scheduled {
+                at,
+                event: Event::MouseInput {
+                    action: MouseAction::Motion,
+                    button,
+                    col,
+                    row,
+                    pixel_coords: None,
+                    mods,
+                },
+            });
+            last_scheduled_cell = (col, row);
+        }
+    }
+
+    let (t_last, (x_last, y_last)) = *samples.last().unwrap();
+    if is_drag {
+        mouse_segments.push(MouseSegment {
+            start_time: t_last,
+            end_time: t_last + per,
+            start_col: x_last,
+            start_row: y_last,
+            end_col: x_last,
+            end_row: y_last,
+            state: MouseState::Clicking,
+        });
+        *cursor = t_last + per;
+        out.push(Scheduled {
+            at: *cursor,
+            event: Event::MouseInput {
+                action: MouseAction::Release,
+                button: Some(MouseButton::Left),
+                col: x_last.round() as u16,
+                row: y_last.round() as u16,
+                pixel_coords: None,
+                mods,
+            },
+        });
+    } else {
+        *cursor = t_last;
+    }
+}
+
 fn generate_spline_points_f32(coords: &[(u16, u16)]) -> Vec<(f32, f32)> {
     if coords.is_empty() {
         return Vec::new();
     }
     if coords.len() == 1 {
-        return vec![(coords[0].0 as f32, coords[0].1 as f32)];
+        return vec![(f32::from(coords[0].0), f32::from(coords[0].1))];
     }
 
     let mut out = Vec::new();
     let m = coords.len();
 
     for i in 0..m - 1 {
-        let p1 = (coords[i].0 as f32, coords[i].1 as f32);
-        let p2 = (coords[i + 1].0 as f32, coords[i + 1].1 as f32);
+        let p1 = (f32::from(coords[i].0), f32::from(coords[i].1));
+        let p2 = (f32::from(coords[i + 1].0), f32::from(coords[i + 1].1));
         let p0 = if i == 0 {
             p1
         } else {
-            (coords[i - 1].0 as f32, coords[i - 1].1 as f32)
+            (f32::from(coords[i - 1].0), f32::from(coords[i - 1].1))
         };
-        let p3 = if i == m - 2 {
+        let p3 = if i + 2 >= m {
             p2
         } else {
-            (coords[i + 2].0 as f32, coords[i + 2].1 as f32)
+            (f32::from(coords[i + 2].0), f32::from(coords[i + 2].1))
         };
 
-        let dx = p2.0 - p1.0;
-        let dy = p2.1 - p1.1;
-        let dist = (dx * dx + dy * dy).sqrt();
-        let steps = (dist * 10.0).ceil() as usize;
+        let dist = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
+        let steps = (dist * 4.0).ceil() as usize;
         let steps = steps.max(10);
 
         for step in 0..steps {
@@ -1185,91 +1107,79 @@ fn generate_spline_points_f32(coords: &[(u16, u16)]) -> Vec<(f32, f32)> {
                     + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * u.powi(2)
                     + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * u.powi(3));
 
-            out.push((x, y));
+            out.push((x.max(0.0), y.max(0.0)));
         }
     }
 
-    let final_pt = (coords[m - 1].0 as f32, coords[m - 1].1 as f32);
+    let final_pt = (f32::from(coords[m - 1].0), f32::from(coords[m - 1].1));
     out.push(final_pt);
-
     out
-}
-
-fn map_mods_to_ghostty(mods: crate::script::ModSet) -> libghostty_vt::key::Mods {
-    let mut g_mods = libghostty_vt::key::Mods::empty();
-    if mods.shift {
-        g_mods |= libghostty_vt::key::Mods::SHIFT;
-    }
-    if mods.alt {
-        g_mods |= libghostty_vt::key::Mods::ALT;
-    }
-    if mods.ctrl {
-        g_mods |= libghostty_vt::key::Mods::CTRL;
-    }
-    if mods.super_key {
-        g_mods |= libghostty_vt::key::Mods::SUPER;
-    }
-    g_mods
 }
 
 // ---------------------------------------------------------------------------
 // Event execution
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct WaitState {
     scope: WaitScope,
     pattern: String,
     deadline: Duration,
-    /// Wall-clock time when this Wait was dispatched. Used to extend
-    /// `total_duration` when the Wait resolves after the pre-computed
-    /// timeline end, so frames captured during the Wait period remain
-    /// visible in the output.
     started_at: Duration,
     re: Regex,
 }
 
-fn execute_event(
-    event: &Event,
-    pty: &Pty,
-    translator: &mut KeyTranslator,
-    terminal: &Terminal<'_>,
-    opts: &ViewportConfig,
-    hidden: &mut bool,
-    wait_state: &mut Option<WaitState>,
-    clipboard: &mut String,
-    pending_screenshots: &mut Vec<PathBuf>,
+struct ExecuteContext<'a, 't> {
+    pty: &'a Pty,
+    translator: &'a mut KeyTranslator<'t>,
+    mouse_translator: &'a mut MouseTranslator<'t>,
+    terminal: &'a Terminal<'t>,
+    opts: &'a ViewportConfig,
+    hidden: &'a mut bool,
+    wait_state: &'a mut Option<WaitState>,
+    clipboard: &'a mut String,
+    pending_screenshots: &'a mut Vec<PathBuf>,
     start: Instant,
-) -> Result<()> {
+}
+
+pub(crate) fn encode_paste_bytes(text: &str, terminal: &Terminal<'_>) -> Vec<u8> {
+    let bracketed = terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+    if bracketed {
+        let sanitized = text.replace("\x1b[201~", "");
+        let mut out = Vec::with_capacity(sanitized.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(sanitized.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+fn execute_event(event: &Event, ctx: &mut ExecuteContext<'_, '_>) -> Result<()> {
     match event {
         Event::Type { text, .. } => {
-            // Each character is one expanded event – just send it.
-            pty.write(text.as_bytes());
+            ctx.pty.write(text.as_bytes());
         }
         Event::Key { key, action, .. } => {
-            warn_if_kitty_extended_required(key, *action, terminal)?;
-            let bytes = translator.encode(key, *action, terminal)?;
-            // The `Space` key shouldn't be sent through the encoder when
-            // we're inside `Type` semantics, but for top‑level Space presses
-            // a literal " " is the right thing.
+            warn_if_kitty_extended_required(key, *action, ctx.terminal)?;
+            let bytes = ctx.translator.encode(key, *action, ctx.terminal)?;
             if !bytes.is_empty() {
-                pty.write(bytes);
+                ctx.pty.write(bytes);
             } else if let NamedKey::Space = key.key {
-                pty.write(b" ");
+                ctx.pty.write(b" ");
             }
         }
-        Event::Sleep(_) => {
-            // Sleep is materialised as a gap in the timeline; nothing to do
-            // when we hit the (zero‑width) marker.
-        }
+        Event::Sleep(_) => {}
         Event::Wait {
             scope,
             timeout,
             pattern,
         } => {
-            let now = start.elapsed();
+            let now = ctx.start.elapsed();
             let re =
                 Regex::new(pattern).with_context(|| format!("invalid Wait regex `{pattern}`"))?;
-            *wait_state = Some(WaitState {
+            *ctx.wait_state = Some(WaitState {
                 scope: *scope,
                 pattern: pattern.clone(),
                 deadline: now + *timeout,
@@ -1278,12 +1188,15 @@ fn execute_event(
             });
         }
         Event::Screenshot(path) => {
-            pending_screenshots.push(resolve_output_path(path));
+            ctx.pending_screenshots.push(PathBuf::from(path));
         }
-        Event::Copy(text) => *clipboard = text.clone(),
-        Event::Paste => pty.write(clipboard.as_bytes()),
-        Event::Hide => *hidden = true,
-        Event::Show => *hidden = false,
+        Event::Copy(text) => *ctx.clipboard = text.clone(),
+        Event::Paste => {
+            let payload = encode_paste_bytes(ctx.clipboard, ctx.terminal);
+            ctx.pty.write(&payload);
+        }
+        Event::Hide => *ctx.hidden = true,
+        Event::Show => *ctx.hidden = false,
         Event::MouseInput {
             action,
             button,
@@ -1292,61 +1205,23 @@ fn execute_event(
             pixel_coords,
             mods,
         } => {
-            let pos = if let Some((x_px, y_px)) = pixel_coords {
-                libghostty_vt::mouse::Position {
-                    x: *x_px as f32,
-                    y: *y_px as f32,
-                }
-            } else {
-                let x =
-                    (*col as f32 * opts.cell_width_px as f32) + (opts.cell_width_px as f32 / 2.0);
-                let y =
-                    (*row as f32 * opts.cell_height_px as f32) + (opts.cell_height_px as f32 / 2.0);
-                libghostty_vt::mouse::Position { x, y }
-            };
-
-            let mut encoder = libghostty_vt::mouse::Encoder::new()?;
-            encoder.set_options_from_terminal(terminal);
-
-            let size = libghostty_vt::mouse::EncoderSize {
-                screen_width: opts.cols as u32 * opts.cell_width_px,
-                screen_height: opts.rows as u32 * opts.cell_height_px,
-                cell_width: opts.cell_width_px,
-                cell_height: opts.cell_height_px,
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            };
-            encoder.set_size(size)?;
-
-            let any_pressed = match action {
-                crate::script::MouseAction::Press => true,
-                crate::script::MouseAction::Release => false,
-                crate::script::MouseAction::Motion => button.is_some(),
-            };
-            encoder.set_any_button_pressed(any_pressed);
-
-            let mut mouse_event = libghostty_vt::mouse::Event::new()?;
-            mouse_event.set_action(match action {
-                crate::script::MouseAction::Press => libghostty_vt::mouse::Action::Press,
-                crate::script::MouseAction::Release => libghostty_vt::mouse::Action::Release,
-                crate::script::MouseAction::Motion => libghostty_vt::mouse::Action::Motion,
-            });
-            mouse_event.set_button(button.map(|b| match b {
-                crate::script::MouseButton::Left => libghostty_vt::mouse::Button::Left,
-                crate::script::MouseButton::Right => libghostty_vt::mouse::Button::Right,
-                crate::script::MouseButton::Middle => libghostty_vt::mouse::Button::Middle,
-                crate::script::MouseButton::WheelUp => libghostty_vt::mouse::Button::Four,
-                crate::script::MouseButton::WheelDown => libghostty_vt::mouse::Button::Five,
-            }));
-            mouse_event.set_position(pos);
-            mouse_event.set_mods(map_mods_to_ghostty(*mods));
-
-            let mut buf = vec![0u8; 64];
-            let len = encoder.encode(&mouse_event, &mut buf)?;
-            if len > 0 {
-                pty.write(&buf[..len]);
+            let bytes = ctx.mouse_translator.encode(
+                MouseEncodeRequest {
+                    action: *action,
+                    button: *button,
+                    col: *col,
+                    row: *row,
+                    pixel_coords: *pixel_coords,
+                    mods: *mods,
+                    cols: ctx.opts.cols,
+                    rows: ctx.opts.rows,
+                    cell_width_px: ctx.opts.cell_width_px,
+                    cell_height_px: ctx.opts.cell_height_px,
+                },
+                ctx.terminal,
+            )?;
+            if !bytes.is_empty() {
+                ctx.pty.write(bytes);
             }
         }
         Event::Click { .. }
@@ -1382,10 +1257,6 @@ fn warn_if_kitty_extended_required(
         );
     }
     Ok(())
-}
-
-fn resolve_output_path(path: &str) -> PathBuf {
-    PathBuf::from(path)
 }
 
 fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -> Result<()> {
@@ -1509,8 +1380,7 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
                                 .text
                                 .chars()
                                 .next()
-                                .map(|ch| ch.width() == Some(2))
-                                .unwrap_or(false)
+                                .is_some_and(|ch| ch.width() == Some(2))
                         } else {
                             false
                         };
@@ -1527,7 +1397,7 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
             .with_context(|| format!("writing screenshot {}", path.display()))?;
         Ok(())
     } else {
-        anyhow::bail!("Unsupported screenshot extension: {}", ext);
+        anyhow::bail!("Unsupported screenshot extension: {ext}");
     }
 }
 
@@ -1537,29 +1407,46 @@ fn matches_wait(term: &Terminal<'_>, w: &WaitState) -> Result<bool> {
 }
 
 fn read_screen_text(term: &Terminal<'_>, scope: WaitScope) -> Result<String> {
-    // Use grid_ref for direct cell access. A temporary RenderState snapshot
-    // would update the terminal's render-dirty tracking and cause the main
-    // render_state (used in `capture`) to miss subsequent cell changes,
-    // resulting in stale frames during long Wait periods.
-    let rows = term.rows()? as u32;
-    let cols = term.cols()? as u16;
+    // Use grid_ref for direct cell access so we do not perturb the main
+    // RenderState's dirty tracking during Wait polling.
+    let rows = u32::from(term.rows()?);
+    let cols = term.cols()?;
     let mut last_line = String::new();
     let mut all = String::new();
     let mut line = String::new();
-    let mut buf = ['\0'; 8];
+    let mut buf = vec!['\0'; 16];
 
     for row in 0..rows {
         line.clear();
         for col in 0..cols {
             let gref = term.grid_ref(Point::Viewport(Coordinate { x: col, y: row }))?;
-            match gref.graphemes(&mut buf) {
-                Ok(0) => line.push(' '),
-                Ok(n) => {
-                    for &ch in &buf[..n] {
-                        line.push(ch);
+            if let Ok(cell) = gref.cell()
+                && matches!(cell.wide(), Ok(CellWide::SpacerTail))
+            {
+                // Continuation cell of a 2-column wide character — do not emit an extra space.
+                continue;
+            }
+
+            loop {
+                match gref.graphemes(&mut buf) {
+                    Ok(0) => {
+                        line.push(' ');
+                        break;
+                    }
+                    Ok(n) => {
+                        for &ch in &buf[..n] {
+                            line.push(ch);
+                        }
+                        break;
+                    }
+                    Err(GhosttyError::OutOfSpace { required }) => {
+                        buf.resize(required.max(buf.len() * 2), '\0');
+                    }
+                    Err(_) => {
+                        line.push(' ');
+                        break;
                     }
                 }
-                Err(_) => line.push(' '),
             }
         }
         let trimmed = line.trim_end();
@@ -1579,6 +1466,7 @@ fn read_screen_text(term: &Terminal<'_>, scope: WaitScope) -> Result<String> {
 // Frame capture
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn capture<'a>(
     render_state: &mut RenderState<'a>,
     row_it: &mut RowIterator<'a>,
@@ -1617,7 +1505,9 @@ pub fn capture<'a>(
             let idx = (row as usize) * (cols as usize) + (col as usize);
             let glen = cell.graphemes_len()?;
             let text = if glen > 0 {
-                cell.graphemes()?.into_iter().collect::<String>()
+                let mut s = String::new();
+                cell.graphemes_utf8(&mut s)?;
+                s
             } else {
                 String::new()
             };
@@ -1640,8 +1530,6 @@ pub fn capture<'a>(
             if style.faint {
                 flags |= style_flags::DIM;
             }
-            // Underline is an enum (None/Single/Double/...) – treat anything
-            // non‑None as a generic underline for now.
             if !matches!(style.underline, libghostty_vt::style::Underline::None) {
                 flags |= style_flags::UNDERLINE;
             }
@@ -1656,7 +1544,6 @@ pub fn capture<'a>(
         row += 1;
     }
 
-    // Raw cursor position from the terminal (before blink logic).
     let raw_cursor_pos = if snap.cursor_visible()? {
         snap.cursor_viewport()?.map(|vp| (vp.x, vp.y))
     } else {
@@ -1664,11 +1551,7 @@ pub fn capture<'a>(
     };
 
     if let Some(pos) = raw_cursor_pos {
-        if let Some(prev) = *prev_cursor_pos {
-            if pos != prev {
-                *last_cursor_moved_at = Some(at);
-            }
-        } else {
+        if *prev_cursor_pos != Some(pos) {
             *last_cursor_moved_at = Some(at);
         }
         *prev_cursor_pos = Some(pos);
@@ -1681,29 +1564,14 @@ pub fn capture<'a>(
             Some(pos)
         } else {
             match *last_cursor_moved_at {
-                None => {
-                    // Cursor has not moved since recording started; use
-                    // absolute-time blink so initial frames animate normally.
-                    if cursor_visible_at(at) {
-                        Some(pos)
-                    } else {
-                        None
-                    }
-                }
+                None => cursor_visible_at(at).then_some(pos),
                 Some(moved_at) => {
                     let time_since_move = at.saturating_sub(moved_at);
                     if time_since_move < CURSOR_BLINK_RESTART_DELAY {
-                        // Cursor moved recently — keep it solid.
                         Some(pos)
                     } else {
-                        // Cursor has been stationary long enough; blink from
-                        // the moment it became stationary.
                         let blink_t = time_since_move - CURSOR_BLINK_RESTART_DELAY;
-                        if cursor_visible_at(blink_t) {
-                            Some(pos)
-                        } else {
-                            None
-                        }
+                        cursor_visible_at(blink_t).then_some(pos)
                     }
                 }
             }
@@ -1735,15 +1603,11 @@ pub fn capture<'a>(
     ))
 }
 
-/// After the cursor has been stationary for this long, blinking resumes.
-/// Equals one blink half-period (same value as `CURSOR_BLINK_HALF_PERIOD_MS`
-/// inside `cursor_visible_at`), which is 0.5 × the full 600 ms blink cycle.
 const CURSOR_BLINK_RESTART_DELAY: Duration = Duration::from_millis(300);
 
 fn cursor_visible_at(at: Duration) -> bool {
     const CURSOR_BLINK_HALF_PERIOD_MS: u128 = 300;
-    // Match a simple block cursor blink: 300ms visible, 300ms hidden.
-    (at.as_millis() / CURSOR_BLINK_HALF_PERIOD_MS) % 2 == 0
+    (at.as_millis() / CURSOR_BLINK_HALF_PERIOD_MS).is_multiple_of(2)
 }
 
 fn rgb_to_arr(c: Rgb) -> [u8; 3] {
@@ -1773,144 +1637,28 @@ fn compute_next_deadline(
     next.max(now)
 }
 
-/// Borrow a raw fd as a `BorrowedFd` for use with `nix::poll`. The caller
-/// guarantees the fd outlives the returned borrow.
-unsafe fn borrow_fd(fd: std::os::fd::RawFd) -> std::os::fd::BorrowedFd<'static> {
-    unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
-}
-
-// Suppress unused field warnings on WaitState fields used only via Debug.
-impl std::fmt::Debug for WaitState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WaitState")
-            .field("scope", &self.scope)
-            .field("pattern", &self.pattern)
-            .field("started_at", &self.started_at)
-            .field("deadline", &self.deadline)
-            .finish()
-    }
-}
-
-// `_re` is used at runtime through `matches_wait`.
-fn _silence_warnings(w: &WaitState) -> &Regex {
-    &w.re
-}
-
 // ---------------------------------------------------------------------------
-// Escape sequence and terminal mode logging helpers
+// Terminal mode & state transition logging
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Clone)]
-pub struct Osc22Parser {
-    state: ParserState,
-    buffer: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ParserState {
-    #[default]
-    Ground,
-    Esc,
-    Osc,
-    Osc2,
-    Osc22,
-    Osc22Semi,
-    CollectEsc,
-}
-
-impl Osc22Parser {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn feed(&mut self, byte: u8, mut on_shape: impl FnMut(String)) {
-        match self.state {
-            ParserState::Ground => {
-                if byte == 0x1b {
-                    self.state = ParserState::Esc;
-                } else if byte == 0x9d {
-                    self.state = ParserState::Osc;
-                }
-            }
-            ParserState::Esc => {
-                if byte == b']' {
-                    self.state = ParserState::Osc;
-                } else {
-                    self.state = ParserState::Ground;
-                }
-            }
-            ParserState::Osc => {
-                if byte == b'2' {
-                    self.state = ParserState::Osc2;
-                } else {
-                    self.state = ParserState::Ground;
-                }
-            }
-            ParserState::Osc2 => {
-                if byte == b'2' {
-                    self.state = ParserState::Osc22;
-                } else {
-                    self.state = ParserState::Ground;
-                }
-            }
-            ParserState::Osc22 => {
-                if byte == b';' {
-                    self.state = ParserState::Osc22Semi;
-                    self.buffer.clear();
-                } else {
-                    self.state = ParserState::Ground;
-                }
-            }
-            ParserState::Osc22Semi => {
-                if byte == 0x07 {
-                    if let Ok(shape) = String::from_utf8(self.buffer.clone()) {
-                        on_shape(shape);
-                    }
-                    self.state = ParserState::Ground;
-                } else if byte == 0x1b {
-                    self.state = ParserState::CollectEsc;
-                } else {
-                    self.buffer.push(byte);
-                }
-            }
-            ParserState::CollectEsc => {
-                if byte == b'\\' {
-                    if let Ok(shape) = String::from_utf8(self.buffer.clone()) {
-                        on_shape(shape);
-                    }
-                    self.state = ParserState::Ground;
-                } else {
-                    self.buffer.push(0x1b);
-                    if byte == 0x1b {
-                        // stay in CollectEsc
-                    } else {
-                        self.buffer.push(byte);
-                        self.state = ParserState::Osc22Semi;
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn format_kitty_flags(flags: libghostty_vt::key::KittyKeyFlags) -> String {
-    if flags.is_empty() || flags == libghostty_vt::key::KittyKeyFlags::DISABLED {
+pub fn format_kitty_flags(flags: KittyKeyFlags) -> String {
+    if flags.is_empty() || flags == KittyKeyFlags::DISABLED {
         return "disabled".to_string();
     }
     let mut parts = Vec::new();
-    if flags.contains(libghostty_vt::key::KittyKeyFlags::DISAMBIGUATE) {
+    if flags.contains(KittyKeyFlags::DISAMBIGUATE) {
         parts.push("DISAMBIGUATE");
     }
-    if flags.contains(libghostty_vt::key::KittyKeyFlags::REPORT_EVENTS) {
+    if flags.contains(KittyKeyFlags::REPORT_EVENTS) {
         parts.push("REPORT_EVENTS");
     }
-    if flags.contains(libghostty_vt::key::KittyKeyFlags::REPORT_ALTERNATES) {
+    if flags.contains(KittyKeyFlags::REPORT_ALTERNATES) {
         parts.push("REPORT_ALTERNATES");
     }
-    if flags.contains(libghostty_vt::key::KittyKeyFlags::REPORT_ALL) {
+    if flags.contains(KittyKeyFlags::REPORT_ALL) {
         parts.push("REPORT_ALL");
     }
-    if flags.contains(libghostty_vt::key::KittyKeyFlags::REPORT_ASSOCIATED) {
+    if flags.contains(KittyKeyFlags::REPORT_ASSOCIATED) {
         parts.push("REPORT_ASSOCIATED");
     }
     if parts.is_empty() {
@@ -1919,10 +1667,11 @@ pub fn format_kitty_flags(flags: libghostty_vt::key::KittyKeyFlags) -> String {
     parts.join("+")
 }
 
+#[derive(Default)]
 pub struct TerminalStateTracker {
     prev_mouse_capture: Option<String>,
-    prev_kitty_flags: Option<libghostty_vt::key::KittyKeyFlags>,
-    prev_title: Option<String>,
+    prev_kitty_flags: Option<KittyKeyFlags>,
+    prev_mouse_shape: Option<libghostty_vt::mouse::Shape>,
     prev_screen: Option<libghostty_vt::screen::Screen>,
     prev_bracketed_paste: Option<bool>,
     prev_cursor_visible: Option<bool>,
@@ -1930,19 +1679,10 @@ pub struct TerminalStateTracker {
 
 impl TerminalStateTracker {
     pub fn new() -> Self {
-        Self {
-            prev_mouse_capture: None,
-            prev_kitty_flags: None,
-            prev_title: None,
-            prev_screen: None,
-            prev_bracketed_paste: None,
-            prev_cursor_visible: None,
-        }
+        Self::default()
     }
 
-    pub fn update_and_log(&mut self, terminal: &libghostty_vt::Terminal<'_>) {
-        use libghostty_vt::mode::Mode;
-
+    pub fn update_and_log(&mut self, terminal: &Terminal<'_>) {
         // 1. Mouse capture
         let x10 = terminal.mode(Mode::X10_MOUSE).unwrap_or(false);
         let normal = terminal.mode(Mode::NORMAL_MOUSE).unwrap_or(false);
@@ -1962,81 +1702,78 @@ impl TerminalStateTracker {
         };
 
         let mouse_capture = if base_mode != "disabled" {
-            let mut format = None;
-            if terminal.mode(Mode::SGR_PIXELS_MOUSE).unwrap_or(false) {
-                format = Some("Pixel Coords");
+            let format = if terminal.mode(Mode::SGR_PIXELS_MOUSE).unwrap_or(false) {
+                Some("Pixel Coords")
             } else if terminal.mode(Mode::SGR_MOUSE).unwrap_or(false) {
-                format = Some("SGR Coords");
+                Some("SGR Coords")
             } else if terminal.mode(Mode::URXVT_MOUSE).unwrap_or(false) {
-                format = Some("URXVT Coords");
+                Some("URXVT Coords")
             } else if terminal.mode(Mode::UTF8_MOUSE).unwrap_or(false) {
-                format = Some("UTF-8 Coords");
-            }
+                Some("UTF-8 Coords")
+            } else {
+                None
+            };
 
             if let Some(fmt) = format {
-                format!("{} ({}) events", base_mode, fmt)
+                format!("{base_mode} ({fmt}) events")
             } else {
-                format!("{} events", base_mode)
+                format!("{base_mode} events")
             }
         } else {
             "disabled".to_string()
         };
 
         if self.prev_mouse_capture.as_ref() != Some(&mouse_capture) {
-            if self.prev_mouse_capture.is_some() {
-                info!("Program changed mouse capture to: {}", mouse_capture);
-            } else if mouse_capture != "disabled" {
-                info!("Program changed mouse capture to: {}", mouse_capture);
+            if self.prev_mouse_capture.is_some() || mouse_capture != "disabled" {
+                info!("Program changed mouse capture to: {mouse_capture}");
             }
             self.prev_mouse_capture = Some(mouse_capture);
         }
 
         // 2. Kitty keyboard protocol flags
-        if let Ok(flags) = terminal.kitty_keyboard_flags() {
-            if self.prev_kitty_flags != Some(flags) {
-                if self.prev_kitty_flags.is_some() {
-                    if flags.is_empty() || flags == libghostty_vt::key::KittyKeyFlags::DISABLED {
-                        info!("Program disabled kitty keyboard protocol");
-                    } else {
-                        info!(
-                            "Program enabled kitty keyboard protocol: {}",
-                            format_kitty_flags(flags)
-                        );
-                    }
-                } else if !flags.is_empty() && flags != libghostty_vt::key::KittyKeyFlags::DISABLED
-                {
+        if let Ok(flags) = terminal.kitty_keyboard_flags()
+            && self.prev_kitty_flags != Some(flags)
+        {
+            if self.prev_kitty_flags.is_some() {
+                if flags.is_empty() || flags == KittyKeyFlags::DISABLED {
+                    info!("Program disabled kitty keyboard protocol");
+                } else {
                     info!(
                         "Program enabled kitty keyboard protocol: {}",
                         format_kitty_flags(flags)
                     );
                 }
-                self.prev_kitty_flags = Some(flags);
+            } else if !flags.is_empty() && flags != KittyKeyFlags::DISABLED {
+                info!(
+                    "Program enabled kitty keyboard protocol: {}",
+                    format_kitty_flags(flags)
+                );
             }
+            self.prev_kitty_flags = Some(flags);
         }
 
-        // 3. Window title
-        if let Ok(title) = terminal.title() {
-            let title_str = String::from_utf8_lossy(title).into_owned();
-            if self.prev_title.as_ref() != Some(&title_str) {
-                if self.prev_title.is_some() {
-                    info!("Program changed window title to: {:?}", title_str);
-                }
-                self.prev_title = Some(title_str);
+        // 3. Mouse pointer shape (OSC 22 tracked natively by libghostty-vt)
+        if let Ok(shape) = terminal.mouse_shape()
+            && self.prev_mouse_shape != Some(shape)
+        {
+            if self.prev_mouse_shape.is_some() {
+                info!("Program changed mouse pointer shape to: {shape:?}");
             }
+            self.prev_mouse_shape = Some(shape);
         }
 
         // 4. Screen buffer
-        if let Ok(screen) = terminal.active_screen() {
-            if self.prev_screen != Some(screen) {
-                if self.prev_screen.is_some() {
-                    let screen_name = match screen {
-                        libghostty_vt::screen::Screen::Primary => "Primary Screen",
-                        libghostty_vt::screen::Screen::Alternate => "Alternate Screen",
-                    };
-                    info!("Program changed screen buffer to: {}", screen_name);
-                }
-                self.prev_screen = Some(screen);
+        if let Ok(screen) = terminal.active_screen()
+            && self.prev_screen != Some(screen)
+        {
+            if self.prev_screen.is_some() {
+                let screen_name = match screen {
+                    libghostty_vt::screen::Screen::Primary => "Primary Screen",
+                    libghostty_vt::screen::Screen::Alternate => "Alternate Screen",
+                };
+                info!("Program changed screen buffer to: {screen_name}");
             }
+            self.prev_screen = Some(screen);
         }
 
         // 5. Bracketed paste
@@ -2056,16 +1793,16 @@ impl TerminalStateTracker {
         }
 
         // 6. Cursor visible
-        if let Ok(visible) = terminal.is_cursor_visible() {
-            if self.prev_cursor_visible != Some(visible) {
-                if self.prev_cursor_visible.is_some() {
-                    info!(
-                        "Program changed cursor visibility to: {}",
-                        if visible { "visible" } else { "hidden" }
-                    );
-                }
-                self.prev_cursor_visible = Some(visible);
+        if let Ok(visible) = terminal.is_cursor_visible()
+            && self.prev_cursor_visible != Some(visible)
+        {
+            if self.prev_cursor_visible.is_some() {
+                info!(
+                    "Program changed cursor visibility to: {}",
+                    if visible { "visible" } else { "hidden" }
+                );
             }
+            self.prev_cursor_visible = Some(visible);
         }
     }
 }
@@ -2078,6 +1815,7 @@ mod tests {
         time::Duration,
     };
 
+    use easing_function::easings::StandardEasing;
     use libghostty_vt::Terminal;
     use tracing_subscriber::fmt::MakeWriter;
 
@@ -2137,11 +1875,6 @@ mod tests {
     fn vhs_defaults_produce_expected_layout() {
         let opts = derive_options(&Settings::default());
 
-        // JetBrains Mono at 22px, letterSpacing=1.0, lineHeight=1.0:
-        //   char_advance ≈ 13.2 → cell_w = round(13.2 + 1.0) = 14
-        //   bbox_h (ascent - descent) ≈ 29.x → cell_h = ceil(29.x * 1.0) = 30
-        //   cols = floor(1080 / 14) = 77
-        //   rows = floor(480  / 30) = 16
         assert_eq!(opts.cell_width_px, 14);
         assert_eq!(opts.cell_height_px, 30);
         assert_eq!(opts.cols, 77);
@@ -2177,7 +1910,9 @@ mod tests {
     #[test]
     fn emits_warning_for_kitty_dependent_keys_when_kitty_disabled() {
         let mut terminal = Terminal::new(80, 24).expect("terminal");
-        terminal.set_scrollback_max_lines(100).expect("scrollback");
+        terminal
+            .set_scrollback_max_lines(100)
+            .expect("scrollback");
 
         let spec = KeySpec {
             key: NamedKey::Right,
@@ -2220,7 +1955,7 @@ mod tests {
                 },
                 action: KeyAction::Press,
                 count: 1,
-                delay: Duration::from_millis(0),
+                delay: Duration::ZERO,
             },
         ];
 
@@ -2231,10 +1966,31 @@ mod tests {
         assert_eq!(timeline[2].at, Duration::from_millis(80));
         assert_eq!(end, Duration::from_millis(80));
     }
-}
 
-#[allow(unsafe_code)]
-mod _unsafe_marker {
-    // The `borrow_fd` helper above is `unsafe fn` so we tag the wrapper
-    // module to keep `#![deny(unsafe_code)]` localised if we ever add it.
+    #[test]
+    fn elastic_and_back_easings_do_not_panic_and_keep_monotonic_timestamps() {
+        for easing in [
+            StandardEasing::InBack,
+            StandardEasing::OutBack,
+            StandardEasing::InOutBack,
+            StandardEasing::InElastic,
+            StandardEasing::OutElastic,
+            StandardEasing::InOutElastic,
+        ] {
+            let events = vec![Event::MouseDrag {
+                coords: vec![(5, 5), (25, 15)],
+                mods: ModSet::NONE,
+                delay: Duration::from_millis(120),
+                easing: Some(easing),
+            }];
+            let (timeline, segments, _) = build_timeline(&events, &Settings::default());
+            assert!(!timeline.is_empty());
+            for pair in timeline.windows(2) {
+                assert!(pair[0].at <= pair[1].at);
+            }
+            for seg in &segments {
+                assert!(seg.start_time <= seg.end_time);
+            }
+        }
+    }
 }
