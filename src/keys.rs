@@ -104,19 +104,15 @@ impl<'a> MouseTranslator<'a> {
         })
     }
 
-    pub fn encode(
-        &mut self,
-        req: MouseEncodeRequest,
-        terminal: &Terminal<'_>,
-    ) -> Result<&[u8]> {
+    pub fn encode(&mut self, req: MouseEncodeRequest, terminal: &Terminal<'_>) -> Result<&[u8]> {
         let pos = if let Some((x_px, y_px)) = req.pixel_coords {
             mouse::Position {
                 x: f32::from(x_px),
                 y: f32::from(y_px),
             }
         } else {
-            let x = (f32::from(req.col) * req.cell_width_px as f32)
-                + (req.cell_width_px as f32 / 2.0);
+            let x =
+                (f32::from(req.col) * req.cell_width_px as f32) + (req.cell_width_px as f32 / 2.0);
             let y = (f32::from(req.row) * req.cell_height_px as f32)
                 + (req.cell_height_px as f32 / 2.0);
             mouse::Position { x, y }
@@ -221,11 +217,7 @@ fn lookup_key(k: NamedKey, shift_mod: bool) -> (Key, Option<String>, Option<char
         NamedKey::ScrollDown => (Key::PageDown, None, None),
         NamedKey::Char(c) => {
             let (key, unshifted, shifted) = char_key_info(c);
-            let effective = if shift_mod {
-                shifted.unwrap_or(c)
-            } else {
-                c
-            };
+            let effective = if shift_mod { shifted.unwrap_or(c) } else { c };
             (key, Some(effective.to_string()), Some(unshifted))
         }
     }

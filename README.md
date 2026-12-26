@@ -39,7 +39,7 @@ EVP is extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
     - `Set Shell bash --init-file test.rc`
     - `Set Shell yazi` you can specify any program, not just a shell!
 - EVP has no runtime dependencies
-    - It is a statically linked [musl binary](https://www.musl-libc.org/)
+    - Prebuilt binaries are published for Linux (statically linked [musl](https://www.musl-libc.org/)), macOS (Apple Silicon & Intel), and FreeBSD
     - A collection of useful fonts are embedded into EVP
 - Mouse support: you can script mouse clicks, dragging, movement <img src="https://github.com/HalFrgrd/evp/releases/download/assets/mouse_small.gif" alt="mouse_small" width="500" />
 - Set the terminal size by number of rows / cols or by number of pixels.
@@ -87,13 +87,16 @@ After installing, you can:
 
 
 ### Using EVP in CI
-For automated rendering in workflows, pipelines, or containers, see [EVP in CI](evp_in_ci.md).
+For automated rendering in workflows, pipelines, or containers, see [EVP in CI](docs/ci.md).
+
+### Architecture
+For internals on the PTY runner, streaming renderers, and `evp record`, see [Architecture](docs/architecture.md).
 
 
 
 ## Technology
 EVP runs a shell inside an embedded [libghostty](https://ghostty.org) terminal.
-This allows us to support advanced terminal features in a headless environment such as: complex key combinations; key press and key release events; mouse input support; legacy escape codes: Kitty image protocol (comming soon!).
+This allows us to support advanced terminal features in a headless environment such as: complex key combinations; key press and key release events; mouse input support; legacy escape codes; Kitty image protocol (coming soon!).
 
 The SVG animations use [SMIL](https://developer.mozilla.org/en-US/docs/Web/SVG/Guides/SVG_animation_with_SMIL).
 Fonts are embedded into the SVG using [this method](https://stackoverflow.com/questions/79680618/how-to-embed-a-font-inside-a-svg-file).
@@ -113,7 +116,7 @@ EVP supports a superset of VHS `.tape` script language. Below is a complete temp
 ```elixir
 # --- Output & Dependencies ---
 Output demo.gif                     # Target output file (supports .gif, .svg, .svgz, .json, .stats)
-Output demo.json                    # Multiple outputs are supported. You can use the `--ouput demo.svg` flag also.
+Output demo.json                    # Multiple outputs are supported. You can use the `--output demo.svg` flag also.
 Output demo.svg                     # Recommended
 Output demo.svgz                    # gzip-compressed svg, less widely supported
 Output demo.stats                   # Reports some stats about the rendering process
@@ -132,7 +135,7 @@ Set LineHeight 1.2                  # Line spacing multiplier
 Set LetterSpacing 0                 # Letter spacing adjustment
 Set Width 800                       # Terminal window width in pixels
 Set Height 400                      # Terminal window height in pixels
-Set Cols 100                        # Set terminal width in rows (Set Width has precedence)
+Set Cols 100                        # Set terminal width in columns (Set Width has precedence)
 Set Rows 30                         # Set terminal height in rows (Set Height has precedence)
 Set Padding 10                      # Inner padding between terminal grid and window frame
 Set Margin 20                       # Outer margin around window frame
@@ -189,7 +192,7 @@ Wait+Screen@1s /regex/              # Wait scanning full screen with 1s timeout 
 
 ## Examples
 
-See [examples.md](examples.md) for a showcase of pre-rendered GIF animations demonstrating custom themes, layout controls, mouse input scripting, and window title bars.
+See [docs/examples.md](docs/examples.md) for a showcase of pre-rendered GIF animations demonstrating custom themes, layout controls, mouse input scripting, and window title bars.
 
 ## Serving SVGs / SVGZs
 

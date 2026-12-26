@@ -797,11 +797,11 @@ Sleep 1s
 
     let mut found_title = false;
     for frame in &rec.frames {
-        if let Some(t) = frame.title() {
-            if t == "My Test Title" {
-                found_title = true;
-                break;
-            }
+        if let Some(t) = frame.title()
+            && t == "My Test Title"
+        {
+            found_title = true;
+            break;
         }
     }
     assert!(

@@ -1,8 +1,8 @@
 name: 'evp'
 description: >-
   Render a VHS-format .tape script with evp, producing an animated GIF or SVG.
-  Downloads a prebuilt linux-amd64 binary from the GitHub Release matching the
-  requested version (no Docker, no Rust toolchain required).
+  Downloads a prebuilt binary from the GitHub Release matching the requested
+  version (no Docker, no Rust toolchain required).
 author: 'HalFrgrd'
 branding:
   icon: 'film'
@@ -25,8 +25,8 @@ inputs:
     default: 'latest'
   font:
     description: >-
-      Optional path to a TTF/OTF font for the GIF renderer. Defaults to the
-      embedded JetBrains Mono family.
+      Deprecated (ignored): CLI --font was removed in favor of `Set FontFamily`
+      inside your .tape script.
     required: false
     default: ''
   log-level:
@@ -53,19 +53,14 @@ runs:
   steps:
     - id: install
       shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
 
         repo="${{ github.action_repository || 'HalFrgrd/evp' }}"
         version="${{ inputs.version }}"
         install_dir="${{ inputs.install-dir }}"
-
-        # Skip the install if a matching evp is already on PATH (useful
-        # for self-hosted runners or local testing with `act`).
-        if command -v evp >/dev/null 2>&1; then
-          existing="$(evp --version 2>/dev/null | head -n1 || true)"
-          echo "evp already on PATH: ${existing}"
-        fi
 
         if [ "${version}" = "latest" ]; then
           api="https://api.github.com/repos/${repo}/releases/latest"
@@ -75,7 +70,7 @@ runs:
 
         # Resolve the release JSON (with auth where available — public
         # repos work unauthenticated but we get a much higher rate limit
-        # by sending the workflow's GITHUB_TOKEN).
+        # by sending the workflow's GITHUB_TOKEN to api.github.com).
         auth=()
         if [ -n "${GITHUB_TOKEN:-}" ]; then
           auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
@@ -88,6 +83,17 @@ runs:
           exit 1
         fi
         echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+        version_no_v="${tag#v}"
+
+        # Skip the download if a matching evp is already on PATH (useful
+        # for self-hosted runners or local testing with `act`).
+        if command -v evp >/dev/null 2>&1; then
+          existing="$(evp --version 2>/dev/null | head -n1 || true)"
+          if [ "${existing}" = "evp ${version_no_v}" ]; then
+            echo "matching evp already on PATH (${existing}); skipping download"
+            exit 0
+          fi
+        fi
 
         # Resolve target platform
         os="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -96,16 +102,22 @@ runs:
         case "${os}" in
           linux)
             case "${arch}" in
-              x86_64)  target="x86_64-unknown-linux-musl" ;;
-              aarch64) target="aarch64-unknown-linux-musl" ;;
+              x86_64|amd64)  target="x86_64-unknown-linux-musl" ;;
+              aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
               *) echo "::error ::Unsupported Linux architecture: ${arch}"; exit 1 ;;
             esac
             ;;
           darwin)
             case "${arch}" in
-              x86_64)  target="x86_64-apple-darwin" ;;
-              aarch64) target="aarch64-apple-darwin" ;;
+              x86_64|amd64)  target="x86_64-apple-darwin" ;;
+              aarch64|arm64) target="aarch64-apple-darwin" ;;
               *) echo "::error ::Unsupported macOS architecture: ${arch}"; exit 1 ;;
+            esac
+            ;;
+          freebsd)
+            case "${arch}" in
+              x86_64|amd64)  target="x86_64-unknown-freebsd" ;;
+              *) echo "::error ::Unsupported FreeBSD architecture: ${arch}"; exit 1 ;;
             esac
             ;;
           *)
@@ -114,15 +126,15 @@ runs:
             ;;
         esac
 
-        version_no_v="${tag#v}"
         stage="evp-${version_no_v}-${target}"
         url="https://github.com/${repo}/releases/download/${tag}/${stage}.tar.gz"
         sha_url="${url}.sha256"
 
         tmpdir="$(mktemp -d)"
+        trap 'rm -rf "${tmpdir}"' EXIT
         echo "downloading ${url}"
-        curl -fsSL "${auth[@]}" -o "${tmpdir}/${stage}.tar.gz" "${url}"
-        if curl -fsSL "${auth[@]}" -o "${tmpdir}/${stage}.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
+        curl -fsSL -o "${tmpdir}/${stage}.tar.gz" "${url}"
+        if curl -fsSL -o "${tmpdir}/${stage}.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
           if command -v sha256sum >/dev/null 2>&1; then
             (cd "${tmpdir}" && sha256sum -c "${stage}.tar.gz.sha256")
           else
@@ -133,8 +145,14 @@ runs:
         fi
 
         tar -xzf "${tmpdir}/${stage}.tar.gz" -C "${tmpdir}"
-        mkdir -p "${install_dir}"
-        sudo install -m755 "${tmpdir}/${stage}/evp" "${install_dir}/evp"
+        if [ -d "${install_dir}" ] && [ -w "${install_dir}" ]; then
+          install -m755 "${tmpdir}/${stage}/evp" "${install_dir}/evp"
+        elif mkdir -p "${install_dir}" 2>/dev/null && [ -w "${install_dir}" ]; then
+          install -m755 "${tmpdir}/${stage}/evp" "${install_dir}/evp"
+        else
+          sudo mkdir -p "${install_dir}"
+          sudo install -m755 "${tmpdir}/${stage}/evp" "${install_dir}/evp"
+        fi
         echo "${install_dir}" >> "$GITHUB_PATH"
 
         "${install_dir}/evp" --version
@@ -154,7 +172,7 @@ runs:
           args+=(--output "${output}")
         fi
         if [ -n "${font}" ]; then
-          args+=(--font "${font}")
+          echo "::warning ::The 'font' action input is deprecated and ignored because evp removed --font; use 'Set FontFamily' in your .tape script instead."
         fi
         if [ -n "${log_level}" ]; then
           args+=(--log-level "${log_level}")

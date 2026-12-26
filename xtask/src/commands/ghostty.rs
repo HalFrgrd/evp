@@ -176,10 +176,7 @@ fn run_build(args: BuildArgs) -> Result<()> {
 
     let src_pc = ghostty_install.join("lib/pkgconfig/libghostty-vt-static.pc");
     if !src_pc.exists() {
-        bail!(
-            "expected pkg-config file not found at {}",
-            src_pc.display()
-        );
+        bail!("expected pkg-config file not found at {}", src_pc.display());
     }
     let pc_content = fs::read_to_string(&src_pc)?;
     let fixed_pc = pc_content

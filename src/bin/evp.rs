@@ -202,59 +202,62 @@ fn run_cli(cli: Cli) -> Result<()> {
     log_build_info_debug();
 
     let path = cli.tape.as_ref().expect("clap guarantees this is set");
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    match evp::recording_from_json(&bytes) {
-        Ok(rec) => {
-            info!(
-                frames = rec.frames.len(),
-                cols = rec.cols,
-                rows = rec.rows,
-                "loaded JSON recording"
-            );
+    let is_json_input = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
 
-            let output_paths = if cli.output.is_empty() {
-                bail!("--output is required when rendering from a JSON recording");
-            } else {
-                cli.output.clone()
-            };
+    if is_json_input {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let rec = evp::recording_from_json(&bytes)
+            .with_context(|| format!("parsing JSON recording {}", path.display()))?;
+        info!(
+            frames = rec.frames.len(),
+            cols = rec.cols,
+            rows = rec.rows,
+            "loaded JSON recording"
+        );
 
-            let font_size = if rec.font_size_px > 0.0 {
-                rec.font_size_px
-            } else {
-                16.0
-            };
-            let render_opts = evp::RenderOptions {
-                font_path: None,
-                font_size,
-                line_height: 1.0,
-                letter_spacing: rec.letter_spacing,
-                frame_style: rec.frame_style.clone(),
-                no_system_fonts: cli.no_system_fonts,
-                theme: evp::Theme::vhs_default(),
-                window_bar_title: None,
-                window_bar_font_family: None,
-                window_bar_font_size: None,
-            };
+        let output_paths = if cli.output.is_empty() {
+            bail!("--output is required when rendering from a JSON recording");
+        } else {
+            cli.output.clone()
+        };
 
-            for path in &output_paths {
-                let backend = backend_for_output(
-                    path,
-                    &render_opts,
-                    !cli.no_embed_fonts,
-                    cli.no_system_fonts,
-                )?;
-                info!(path = %path.display(), "rendering from JSON recording");
-                evp::renderer::render_recording(&rec, backend, path.clone())
-                    .with_context(|| format!("failed to render {}", path.display()))?;
-            }
-            info!(elapsed_ms = evp_start.elapsed().as_millis(), "evp finished");
+        let font_size = if rec.font_size_px > 0.0 {
+            rec.font_size_px
+        } else {
+            16.0
+        };
+        let render_opts = evp::RenderOptions {
+            font_path: None,
+            font_size,
+            line_height: 1.0,
+            letter_spacing: rec.letter_spacing,
+            frame_style: rec.frame_style,
+            no_system_fonts: cli.no_system_fonts,
+            theme: evp::Theme::vhs_default(),
+            window_bar_title: None,
+            window_bar_font_family: None,
+            window_bar_font_size: None,
+        };
+
+        for out_path in &output_paths {
+            let backend = backend_for_output(
+                out_path,
+                &render_opts,
+                !cli.no_embed_fonts,
+                cli.no_system_fonts,
+            )?;
+            info!(path = %out_path.display(), "rendering from JSON recording");
+            evp::renderer::render_recording(&rec, backend, out_path.clone())
+                .with_context(|| format!("failed to render {}", out_path.display()))?;
         }
-        Err(_) => {
-            // Fall back to treating it as a script file.
-            let script = evp::parse_script_file(path)
-                .with_context(|| format!("parsing {}", path.display()))?;
-            run_script(&cli, &script, evp_start)?;
-        }
+        info!(elapsed_ms = evp_start.elapsed().as_millis(), "evp finished");
+    } else {
+        let script =
+            evp::parse_script_file(path).with_context(|| format!("parsing {}", path.display()))?;
+        run_script(&cli, &script, evp_start)?;
     }
 
     Ok(())
@@ -423,8 +426,13 @@ fn run_subcommand(command: Commands, cli: &Cli, evp_start: Instant) -> Result<()
             let mut tape = PathBuf::from("demo.tape");
             let mut output_override = None;
             for out in &output {
-                if out.extension().map_or(false, |ext| ext == "tape") {
+                if out.extension().is_some_and(|ext| ext == "tape") {
                     tape = out.clone();
+                } else if output_override.is_some() {
+                    bail!(
+                        "`evp record` supports at most one rendered output file alongside a `.tape` path; render additional formats afterwards with `evp {}`",
+                        tape.display()
+                    );
                 } else {
                     output_override = Some(out.clone());
                 }
@@ -571,7 +579,7 @@ mod tests {
         let cli = Cli::try_parse_from(["evp", "validate", "demo.tape"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Validate { tape }) if tape == PathBuf::from("demo.tape")
+            Some(Commands::Validate { tape }) if tape.as_os_str() == "demo.tape"
         ));
     }
 

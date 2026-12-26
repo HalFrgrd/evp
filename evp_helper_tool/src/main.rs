@@ -377,10 +377,10 @@ fn run_grid_mode() -> std::io::Result<()> {
 
     // Wait for any keypress to exit
     loop {
-        if event::poll(Duration::from_millis(500))? {
-            if let event::Event::Key(_) = event::read()? {
-                break;
-            }
+        if event::poll(Duration::from_millis(500))?
+            && let event::Event::Key(_) = event::read()?
+        {
+            break;
         }
     }
 

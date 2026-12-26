@@ -320,7 +320,11 @@ const EASING_TABLE: &[(StandardEasing, &str, &str)] = &[
     (StandardEasing::OutSine, "EaseOutSine", "easeoutsine"),
     (StandardEasing::InOutSine, "EaseInOutSine", "easeinoutsine"),
     (StandardEasing::InQuadradic, "EaseInQuad", "easeinquadradic"),
-    (StandardEasing::OutQuadradic, "EaseOutQuad", "easeoutquadradic"),
+    (
+        StandardEasing::OutQuadradic,
+        "EaseOutQuad",
+        "easeoutquadradic",
+    ),
     (
         StandardEasing::InOutQuadradic,
         "EaseInOutQuad",
@@ -328,7 +332,11 @@ const EASING_TABLE: &[(StandardEasing, &str, &str)] = &[
     ),
     (StandardEasing::InCubic, "EaseInCubic", "easeincubic"),
     (StandardEasing::OutCubic, "EaseOutCubic", "easeoutcubic"),
-    (StandardEasing::InOutCubic, "EaseInOutCubic", "easeinoutcubic"),
+    (
+        StandardEasing::InOutCubic,
+        "EaseInOutCubic",
+        "easeinoutcubic",
+    ),
     (StandardEasing::InQuartic, "EaseInQuart", "easeinquartic"),
     (StandardEasing::OutQuartic, "EaseOutQuart", "easeoutquartic"),
     (
@@ -359,7 +367,11 @@ const EASING_TABLE: &[(StandardEasing, &str, &str)] = &[
         "easeinoutexponential",
     ),
     (StandardEasing::InCircular, "EaseInCirc", "easeincircular"),
-    (StandardEasing::OutCircular, "EaseOutCirc", "easeoutcircular"),
+    (
+        StandardEasing::OutCircular,
+        "EaseOutCirc",
+        "easeoutcircular",
+    ),
     (
         StandardEasing::InOutCircular,
         "EaseInOutCirc",
@@ -369,7 +381,11 @@ const EASING_TABLE: &[(StandardEasing, &str, &str)] = &[
     (StandardEasing::OutBack, "EaseOutBack", "easeoutback"),
     (StandardEasing::InOutBack, "EaseInOutBack", "easeinoutback"),
     (StandardEasing::InElastic, "EaseInElastic", "easeinelastic"),
-    (StandardEasing::OutElastic, "EaseOutElastic", "easeoutelastic"),
+    (
+        StandardEasing::OutElastic,
+        "EaseOutElastic",
+        "easeoutelastic",
+    ),
     (
         StandardEasing::InOutElastic,
         "EaseInOutElastic",
@@ -377,7 +393,11 @@ const EASING_TABLE: &[(StandardEasing, &str, &str)] = &[
     ),
     (StandardEasing::InBounce, "EaseInBounce", "easeinbounce"),
     (StandardEasing::OutBounce, "EaseOutBounce", "easeoutbounce"),
-    (StandardEasing::InOutBounce, "EaseInOutBounce", "easeinoutbounce"),
+    (
+        StandardEasing::InOutBounce,
+        "EaseInOutBounce",
+        "easeinoutbounce",
+    ),
 ];
 
 pub fn easing_to_name(easing: StandardEasing) -> &'static str {

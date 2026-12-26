@@ -38,7 +38,9 @@ use crate::{
     recording::{CellSnap, MouseState, RawFrame, style_flags},
     render_common::ViewportConfig,
     render_gif::measure_cell_px,
-    script::{Event, KeyAction, ModSet, MouseAction, MouseButton, NamedKey, Script, Settings, WaitScope},
+    script::{
+        Event, KeyAction, ModSet, MouseAction, MouseButton, NamedKey, Script, Settings, WaitScope,
+    },
 };
 
 /// Shared libghostty-vt effect handler that forwards PTY write-backs and logs
@@ -959,7 +961,10 @@ fn schedule_mouse_path(
         };
         let (x0, y0) = spline[idx - 1];
         let (x1, y1) = spline[idx];
-        ((x0 + frac * (x1 - x0)).max(0.0), (y0 + frac * (y1 - y0)).max(0.0))
+        (
+            (x0 + frac * (x1 - x0)).max(0.0),
+            (y0 + frac * (y1 - y0)).max(0.0),
+        )
     };
 
     use easing_function::Easing;
@@ -1910,9 +1915,7 @@ mod tests {
     #[test]
     fn emits_warning_for_kitty_dependent_keys_when_kitty_disabled() {
         let mut terminal = Terminal::new(80, 24).expect("terminal");
-        terminal
-            .set_scrollback_max_lines(100)
-            .expect("scrollback");
+        terminal.set_scrollback_max_lines(100).expect("scrollback");
 
         let spec = KeySpec {
             key: NamedKey::Right,

@@ -12,10 +12,10 @@
 //!   [`RunStats`] only.
 //! - [`run_and_return_recording`] — run with a [`FullRecording`] raw-frame
 //!   consumer and return an in-memory [`Recording`].
-//! - [`run_and_render_gif`] — run and stream frames into gifski while the
-//!   capture is still in progress.
+//! - [`run_and_render_gif`] — run and stream frames into the GIF encoder
+//!   while the capture is still in progress.
 //! - [`run_and_render_svg`] — run and stream frames into the animated SVG
-//!   assembler while capture is in progress.
+//!   renderer while capture is in progress.
 //! - [`run_and_render`] — run and stream frames into one or more renderers.
 //! - [`render_gif`] — turn a [`Recording`] into an animated GIF on disk.
 //! - [`render_svg`] — turn a [`Recording`] into an animated SVG on disk.
@@ -102,7 +102,7 @@ pub fn run_and_return_recording(script: &Script) -> Result<RunOutput> {
 /// Run a parsed script while streaming GIF encoding in parallel.
 ///
 /// This streams dense frames directly from the terminal-driving thread to the
-/// renderer so gifski can encode on the fly.
+/// 256-color delta GIF encoder on the fly.
 pub fn run_and_render_gif(
     script: &Script,
     render_opts: RenderOptions,

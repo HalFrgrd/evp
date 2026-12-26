@@ -22,26 +22,6 @@ expand_path() {
 }
 
 REPO="HalFrgrd/evp"
-find_writable_path_dir() {
-    (
-        IFS=':'
-        for dir in $PATH; do
-            dir="${dir%/}"
-            if [ -n "$dir" ] && [ -d "$dir" ] && [ -w "$dir" ]; then
-                case "$dir" in
-                    /bin|/sbin|/usr/bin|/usr/sbin|/lib*|/opt|/usr/lib*)
-                        continue
-                        ;;
-                    *)
-                        echo "$dir"
-                        exit 0
-                        ;;
-                esac
-            fi
-        done
-        exit 1
-    )
-}
 
 is_in_path() {
     (
@@ -58,16 +38,10 @@ is_in_path() {
 
 if [ -n "${EVP_INSTALL_DIR:-}" ]; then
     INSTALL_DIR="$(expand_path "$EVP_INSTALL_DIR")"
+elif [ "$(id -u)" -eq 0 ] && [ -w "/usr/local/bin" ]; then
+    INSTALL_DIR="/usr/local/bin"
 else
-    if W_DIR="$(find_writable_path_dir)"; then
-        INSTALL_DIR="$W_DIR"
-    else
-        if [ -w "/usr/local/bin" ]; then
-            INSTALL_DIR="/usr/local/bin"
-        else
-            INSTALL_DIR="${HOME}/.local/bin"
-        fi
-    fi
+    INSTALL_DIR="${HOME}/.local/bin"
 fi
 VERSION_OVERRIDE="${EVP_VERSION:-}"
 
@@ -96,8 +70,12 @@ get_latest_version() {
         err "Neither curl nor wget is available. Please install one and retry."
     fi
     version="$(printf '%s' "$tag_url" | sed 's|.*/||' | cut -d' ' -f1 | tr -d '\r\n')"
-    [ -n "$version" ] || err "Could not determine latest version from GitHub Release redirect."
-    echo "$version"
+    case "$version" in
+        v*) echo "$version" ;;
+        *)
+            err "Could not determine latest non-prerelease version from GitHub Releases (got '${version:-empty}'). Specify an explicit tag with EVP_VERSION=vX.Y.Z."
+            ;;
+    esac
 }
 
 verify_sha256() {
@@ -199,6 +177,7 @@ elif [ "$ABS_INSTALL_DIR" = "$ABS_PWD" ]; then
     RUN_CMD="./evp"
 else
     RUN_CMD="${INSTALL_DIR}/evp"
+    warn "${INSTALL_DIR} is not currently on your PATH. Add it with: export PATH=\"${INSTALL_DIR}:\$PATH\""
 fi
 
 say "Installed: ${INSTALL_DIR}/evp"

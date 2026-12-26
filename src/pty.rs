@@ -237,7 +237,8 @@ impl Pty {
 
         // Create a CLOEXEC pipe to detect execvp failures synchronously without
         // a 15ms sleep or prematurely waitpid-reaping fast-exiting commands.
-        let (exec_err_rd, exec_err_wr) = nix::unistd::pipe().context("creating exec status pipe")?;
+        let (exec_err_rd, exec_err_wr) =
+            nix::unistd::pipe().context("creating exec status pipe")?;
         fcntl::fcntl(&exec_err_rd, fcntl::F_SETFD(FdFlag::FD_CLOEXEC))?;
         fcntl::fcntl(&exec_err_wr, fcntl::F_SETFD(FdFlag::FD_CLOEXEC))?;
 
@@ -388,12 +389,7 @@ impl Child {
             // do not survive as orphans holding the slave PTY open.
             let _ = signal::killpg(pid, signal::Signal::SIGKILL);
             let _ = signal::kill(pid, signal::Signal::SIGKILL);
-            loop {
-                match wait::waitpid(pid, None) {
-                    Err(Errno::EINTR) => continue,
-                    _ => break,
-                }
-            }
+            while let Err(Errno::EINTR) = wait::waitpid(pid, None) {}
             *self = Child::Reaped;
         }
     }

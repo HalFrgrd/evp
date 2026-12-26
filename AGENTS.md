@@ -4,29 +4,31 @@ Notes for coding agents (and humans) working in `evp`. Keep this short — it sh
 
 ## Build & Run Invariants
 
-- **Musl Target**: This environment compiles for the `x86_64-unknown-linux-musl` target by default. When calling the compiled binary directly, make sure to use `./target/x86_64-unknown-linux-musl/...` rather than the standard `./target/...` directories.
-- **Standalone Build**: `evp` is a workspace member of a multi-root setup (alongside `libghostty-rs` and `vhs`) but builds standalone via `cargo build`.
-- **Prebuilt Ghostty**: For Copilot/restricted builds, **always** use the prebuilt libghostty pkg-config artifact in `assets/libghostty`; do not rely on vendored Ghostty fetches from `libghostty-vt-sys`. Keep `GHOSTTY_SOURCE_DIR` unset.
-- **Refresh Artifact**: Refresh the prebuilt artifact using `docker buildx bake extract-libghostty`.
-- **Performance Profile**: A release build is required for timing or smoke testing — debug is 15-20× slower because of glyph rasterization and gifski quantization:
+- **Host-Native Default Target**: `cargo build`, `cargo test`, `cargo clippy`, and `cargo xtask` compile for the native host target (macOS or Linux) by default (`./target/release/evp`). Static Linux musl builds pass `--target x86_64-unknown-linux-musl` explicitly in CI and Dockerfiles.
+- **Workspace Layout**: The Cargo workspace contains `evp` (root), `evp_helper_tool` (TUI test fixture), and `xtask` (unified build, CI, comparison, and GIF analysis tooling).
+- **Prebuilt Ghostty**: Builds always link against the prebuilt `libghostty-vt` pkg-config bundle in `assets/libghostty`; do not rely on vendored Ghostty fetches from `libghostty-vt-sys`. Keep `GHOSTTY_SOURCE_DIR` unset.
+- **Build / Refresh Ghostty Artifact**:
+  - Native host (macOS, Linux, FreeBSD with Zig 0.17+): `cargo xtask ghostty build`
+  - Containerized Linux musl: `docker buildx bake extract-libghostty`
+- **Performance Profile**: A release build is required for timing or smoke testing — debug is 15–20× slower because of glyph rasterization and palette matching:
   - Debug: ~200ms/frame
   - Release: ~14ms/frame
-- **Smoke test**: `./target/x86_64-unknown-linux-musl/release/evp ./examples/hello.tape --output /tmp/x.gif`
+- **Smoke test**: `./target/release/evp ./examples/hello.tape --output /tmp/x.gif`
 - **Trace logs**: Append `--log-level trace` (very chatty).
-- **Code Formatting**: Remember to run `cargo fmt` after making any edits to Rust code files.
+- **Code Formatting**: Always run `cargo fmt` after making edits to Rust files, and ensure `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly.
 
 ## Unified Font Architecture (`src/font.rs`)
 
 - **Centralized Source of Truth**: All font loading, glyph fallback selection, and cell metrics calculations are centralized in `src/font.rs`. Avoid ad-hoc font parsing or loading.
-- **Lazy Decompression**: Embedded WOFF2 files (JetBrains Mono Nerd Font Mono variants, Noto Sans Mono, Noto Sans Symbols 2, CJK JP subset, Unifont Upper/CSUR) are lazily decompressed to TTF once at runtime using `OnceLock`, caching the decoded TTF bytes.
-- **FontSet**: Holds loaded fonts and ordered style-specific indices. When looking up a glyph, `FontSet::select_for_char` walks the list to find the first face covering the character, falling back to the primary regular font if none do.
-- **Script Settings**: Font selection is configured strictly via the `.tape` settings (e.g. `Set Font ...`). The `--font` CLI option has been removed.
+- **Lazy Decompression**: Embedded WOFF2 files (JetBrains Mono Nerd Font Mono variants, Noto Sans Mono, Noto Emoji, Noto Sans Symbols 2, CJK JP subset, Unifont Upper/CSUR) are compiled directly from `assets/fonts/*.woff2` and lazily decompressed to TTF once at runtime using `OnceLock`.
+- **FontSet**: Holds loaded fonts and ordered style-specific indices. `FontSet::select_for_char` walks the list to find the first face covering the character, falling back to the primary regular font if none do. Custom fonts (loaded by file path or system font family name) retain the embedded fallback chain for symbols, emoji, and CJK glyphs.
+- **Script Settings**: Font selection is configured strictly via `.tape` settings (`Set FontFamily ...` or `Set Font ...`). The `--font` CLI option has been removed.
 
-## SVG Font Embedding (`src/render_svg.rs`)
+## SVG Renderer & Font Embedding (`src/render_svg.rs`)
 
-- **Subsetting is Mandatory**: We use the `font-subset` crate to create WOFF2 subsets of all required fonts. Only the glyphs actually used in the recording are embedded. If subsetting fails, the renderer returns an error.
-- **WOFF2 base64 Data**: Embedded fonts are always base64-encoded WOFF2 strings in `@font-face` blocks.
-- **Conditional Embedding**: The style block dynamically determines which font variants (bold, italic, CJK fallbacks, etc.) are actually required by scanning the character sets used in the recording. The default font is only embedded if it is actually used.
+- **Multi-Pass Span Optimizer**: The SVG worker collects `RawFrame`s until the session ends, extracts per-cell, cursor, mouse, and window-title time spans, and runs row/tspan/background-rect/scroll optimization passes to emit compact SMIL (`<set>` / `<animate>`) SVG or gzipped `.svgz` files.
+- **Subsetting with Graceful Fallback**: Uses `font-subset` to create base64-encoded WOFF2 `@font-face` subsets containing only the glyphs used in the recording. If a font's permissions disallow subsetting (or subsetting fails), it falls back to embedding the full font; bitmap-only or non-embeddable fonts are omitted with a CSS comment.
+- **Conditional Embedding**: Only font faces actually selected by rendered characters are embedded (box-drawing and braille characters are rendered directly as vector shapes).
 
 ## Streaming Render Pipeline (Must-Know)
 
@@ -47,7 +49,7 @@ Notes for coding agents (and humans) working in `evp`. Keep this short — it sh
   match join { ... h.join() } // Now the worker can exit safely
   ```
 
-- **Gifski rules (`src/render_gif.rs`)**: `gifski::new()` returns `(collector, writer)`. The writer's `write()` blocks until the collector is dropped. Never call `writer.write()` on the same thread as the collector loop unless you've already dropped the collector, or you will deadlock instantly.
+- **GIF Streaming (`src/render_gif.rs`)**: Single worker thread using `gif::Encoder` with a 256-color CIE Lab theme palette (index `255` reserved for transparency, `DisposalMethod::Keep`). Maintain `composited_buf` across frames so anti-aliased edge blending on delta frames always composites against the true previous screen pixel.
 
 ## Threading Invariants
 
@@ -66,7 +68,7 @@ Notes for coding agents (and humans) working in `evp`. Keep this short — it sh
 
 Filter logs with:
 ```bash
-RUST_LOG=evp::runner=debug,evp::render_gif=info,evp::render_svg=info ./target/x86_64-unknown-linux-musl/release/evp ...
+RUST_LOG=evp::runner=debug,evp::render_gif=info,evp::render_svg=info ./target/release/evp ...
 ```
 Look for milestones in order:
 `spawning pty` -> `applied terminal theme theme=...` -> `render thread finished path=...` -> `frames captured`.
@@ -78,11 +80,11 @@ If `render thread finished` doesn't print, it is a renderer-thread deadlock.
 - **Padding**: The recording extends `total_duration` by ~4 frame intervals past the last script event to keep the final state visible and avoid stuck loops.
 - **Pass 1 Slowness**: The first pass of `benchmark_render` is slower due to font loading and allocator warmup.
 
-## Docker Build Environment
+## Tooling (`xtask`) & Docker Build Environment
 
-- `ci/libghostty-pkgconfig.Dockerfile` builds the prebuilt `libghostty-vt` static library, headers, and pkg-config files into `assets/libghostty`.
-- Run `docker buildx bake extract-libghostty` to refresh `assets/libghostty` so local and CI builds do not need network access for Zig/Ghostty fetches.
-- `ci/vhs.Dockerfile` is based on the charmbracelet VHS image and bakes in `scripts/stress_test_program.py` and `scripts/stress_test.tape` for the stress-test comparison run.
+- All build, CI, example rendering, GIF frame inspection, and VHS comparison utilities live in `xtask` (`cargo xtask --help`). There are no standalone Python/shell helper scripts.
+- `ci/libghostty-pkgconfig.Dockerfile` builds the prebuilt `libghostty-vt` static library, headers, and pkg-config files into `assets/libghostty` (`docker buildx bake extract-libghostty`), while `cargo xtask ghostty build` builds `assets/libghostty` natively on macOS, Linux, or FreeBSD.
+- `ci/stress_test.Dockerfile` runs `xtask stress report` against `xtask/tapes/stress_test.tape` to benchmark `evp` vs `vhs`.
 
 ## Common Mistakes & Gotchas (From Past Agents)
 

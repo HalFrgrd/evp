@@ -47,7 +47,7 @@ impl Drop for ScopeTimer {
     }
 }
 
-/// Retrieve the accumulated millisecond timings from the thread-local storage.
+/// Retrieve the accumulated millisecond timings from the global timings map.
 pub fn get_timings() -> HashMap<String, TimingStats> {
     if let Ok(map) = get_timings_map().lock() {
         map.iter()
@@ -66,7 +66,7 @@ pub fn get_timings() -> HashMap<String, TimingStats> {
     }
 }
 
-/// Reset the thread-local timings registry.
+/// Reset the global timings registry.
 pub fn clear_timings() {
     if let Ok(mut map) = get_timings_map().lock() {
         map.clear();

@@ -580,7 +580,9 @@ fn apply_set(rest: &[String], s: &mut Settings) -> Result<()> {
         "FontSize" => s.font_size = parse_positive_f32(&set_scalar_strict(rest, key)?, key)?,
         "Width" => s.width = Some(set_scalar_strict(rest, key)?.parse()?),
         "Height" => s.height = Some(set_scalar_strict(rest, key)?.parse()?),
-        "Cols" | "Columns" => s.cols = Some(parse_nonzero_u16(&set_scalar_strict(rest, key)?, key)?),
+        "Cols" | "Columns" => {
+            s.cols = Some(parse_nonzero_u16(&set_scalar_strict(rest, key)?, key)?)
+        }
         "Rows" => s.rows = Some(parse_nonzero_u16(&set_scalar_strict(rest, key)?, key)?),
         "Padding" => s.padding = set_scalar_strict(rest, key)?.parse()?,
         "Margin" => s.margin = set_scalar_strict(rest, key)?.parse()?,
@@ -590,8 +592,7 @@ fn apply_set(rest: &[String], s: &mut Settings) -> Result<()> {
         "WindowBarTitle" => s.window_bar_title = Some(set_value(rest, key)?),
         "WindowBarFontFamily" => s.window_bar_font_family = Some(set_value(rest, key)?),
         "WindowBarFontSize" => {
-            s.window_bar_font_size =
-                Some(parse_positive_f32(&set_scalar_strict(rest, key)?, key)?);
+            s.window_bar_font_size = Some(parse_positive_f32(&set_scalar_strict(rest, key)?, key)?);
         }
         "BorderRadius" => s.border_radius = set_scalar_strict(rest, key)?.parse()?,
         "LineHeight" => s.line_height = parse_positive_f32(&set_scalar_strict(rest, key)?, key)?,
@@ -807,15 +808,13 @@ fn parse_named_key(last: &str) -> Option<NamedKey> {
         Some(NamedKey::ScrollUp)
     } else if last.eq_ignore_ascii_case("scrolldown") {
         Some(NamedKey::ScrollDown)
-    } else if let Some(m) = parse_modifier_token(last) {
-        Some(match m {
+    } else {
+        parse_modifier_token(last).map(|m| match m {
             Modifier::Ctrl => NamedKey::Control,
             Modifier::Alt => NamedKey::Alt,
             Modifier::Shift => NamedKey::Shift,
             Modifier::Super => NamedKey::Super,
         })
-    } else {
-        None
     }
 }
 
@@ -1199,15 +1198,14 @@ mod tests {
 
     #[test]
     fn unsupported_set_keys_bail() {
-        for key in ["LoopOffset"] {
-            let src = format!("Output out.gif\nSet {key} something\n");
-            let err = parse(&src).unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(
-                msg.contains(key) && msg.contains("VHS feature"),
-                "expected `{key}` to bail with parity error, got: {msg}"
-            );
-        }
+        let key = "LoopOffset";
+        let src = format!("Output out.gif\nSet {key} something\n");
+        let err = parse(&src).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(key) && msg.contains("VHS feature"),
+            "expected `{key}` to bail with parity error, got: {msg}"
+        );
     }
 
     #[test]

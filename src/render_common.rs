@@ -61,6 +61,7 @@ pub fn is_braille(c: char) -> bool {
 }
 
 impl ViewportConfig {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cols: u16,
         rows: u16,

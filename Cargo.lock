@@ -1931,13 +1931,13 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 [[package]]
 name = "termina"
 version = "0.3.3"
-source = "git+https://github.com/HalFrgrd/termina.git#dfa34e768a46d298e4b06fff6242c3d571f7061f"
+source = "git+https://github.com/HalFrgrd/termina.git?rev=dfa34e768a46d298e4b06fff6242c3d571f7061f#dfa34e768a46d298e4b06fff6242c3d571f7061f"
 dependencies = [
  "bitflags 2.13.2",
  "parking_lot",
  "rustix",
  "signal-hook",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2501,6 +2501,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gif",
  "serde",
  "serde_json",
 ]

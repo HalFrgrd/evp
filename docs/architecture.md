@@ -12,7 +12,11 @@ need one.
 
 `evp` expects a prebuilt libghostty pkg-config bundle under
 `assets/libghostty` (`lib/`, `include/`, `share/pkgconfig/`). Generate or
-refresh it with:
+refresh it natively for your host platform (requires Zig 0.17+) with:
+
+`cargo xtask ghostty build`
+
+Or extract the containerized Linux `x86_64-unknown-linux-musl` bundle via Docker:
 
 `docker buildx bake extract-libghostty`
 
@@ -45,14 +49,14 @@ consumer back-pressure is a dropped consumer frame, not a stalled terminal.
 ## Pipeline overview
 
 1. **Parse** the `.tape` source into `Script { settings, env, events, outputs }`
-   ([src/script/parser.rs](src/script/parser.rs)). Durations stay relative.
+   ([src/script/parser.rs](../src/script/parser.rs)). Durations stay relative.
 2. **Spawn raw-frame consumers** as needed: one renderer thread per output
-   ([src/renderer.rs](src/renderer.rs)) and, for library callers that need an
+   ([src/renderer.rs](../src/renderer.rs)) and, for library callers that need an
    in-memory recording, one `FullRecording` worker
-   ([src/full_recording.rs](src/full_recording.rs)).
-3. **Spawn the shell** in a pseudo-terminal ([src/pty.rs](src/pty.rs)) and
+   ([src/full_recording.rs](../src/full_recording.rs)).
+3. **Spawn the shell** in a pseudo-terminal ([src/pty.rs](../src/pty.rs)) and
    construct a `libghostty_vt::Terminal` with the resolved cell grid
-   ([src/runner.rs](src/runner.rs)).
+   ([src/runner.rs](../src/runner.rs)).
 4. **Schedule** every event onto an absolute `Duration` timeline. `Type "abc"`
    is expanded into N single-char events spaced by `TypingSpeed`; `Down 5`
    into 5 key events spaced by `@delay`; `Sleep` advances the cursor without
@@ -67,7 +71,7 @@ consumer back-pressure is a dropped consumer frame, not a stalled terminal.
 
 ## Main runner loop (detailed)
 
-The loop in [src/runner.rs](src/runner.rs) is deadline-driven rather than
+The loop in [src/runner.rs](../src/runner.rs) is deadline-driven rather than
 "tick and sleep", which keeps both timing and interactivity stable:
 
 1. **One-time setup**
@@ -114,8 +118,8 @@ The loop in [src/runner.rs](src/runner.rs) is deadline-driven rather than
 The `evp record` subcommand launches an interactive single-paned terminal multiplexer. It lets users run terminal sessions inside a PTY, record their keystrokes/mouse actions directly to a `.tape` file, and simultaneously stream frames to compile a `demo.gif` in real-time.
 
 ```
-       Crossterm Events
-     (Keyboard, Mouse)
+        Termina Events
+     (Keyboard, Mouse, Paste)
             │
             ▼
      +─────────────+              PTY writes (raw chars/translated codes)
@@ -139,31 +143,31 @@ The `evp record` subcommand launches an interactive single-paned terminal multip
 ### 1. Dual Polling Loop
 `evp record` drives two concurrent input channels inside its central event loop using `crossbeam_channel::select!`:
 * **PTY stdout receiver:** Read bytes coming from the running shell, feed them into `libghostty_vt::Terminal`'s parser to maintain the screen grid state, and trigger a Ratatui host screen redraw.
-* **Crossterm event receiver:** Capture keyboard and mouse inputs from the user's host terminal standard input.
+* **Termina event receiver:** Capture keyboard, mouse, paste, and window-resize events from the user's host terminal via `termina::PlatformTerminal`.
 
 ### 2. Status Bar and Software Blinking
-The host terminal alternates into a full-screen application layout managed by **Ratatui**. The layout is divided into:
-* **Header Line:** Displays `"EVP recording active (X seconds), exit the program to stop recording."` prefixed with a green blinking dot `●`. The blinking is driven via software calculations (`elapsed.as_millis() % 1000 < 500`) to guarantee a consistent visual blink across all terminal emulators.
+The host terminal enters an alternate-screen layout rendered via **Ratatui** (`TerminaBackend`). The layout is divided into:
+* **Header Line:** Displays `"EVP recording active (X seconds)"` prefixed with a blinking indicator `●` and clickable `[Pause]` / `[Stop]` controls.
 * **Divider:** A horizontal border line built using box-drawing characters.
-* **Terminal Body:** Renders the actual cells of the `libghostty-vt` terminal grid using custom Ratatui paragraph styling.
+* **Terminal Body:** Renders the actual cells of the `libghostty-vt` terminal grid alongside the terminal's active cursor shape.
 
 ### 3. Mouse Coordinate Translation
 Because the status bar and divider shrink the vertical height of the terminal viewport by `2` rows:
-* When Crossterm intercepts mouse click/motion coordinates from the host terminal, `evp record` automatically subtracts `2` from the `row` coordinate before encoding and forwarding the event to the PTY.
+* When `termina` intercepts mouse click/motion coordinates from the host terminal, `evp record` subtracts `2` from the `row` coordinate before encoding via `libghostty_vt::mouse::Encoder` and forwarding the event to the PTY.
 * For live rendering, the translated mouse coordinate is attached to the captured `RawFrame::mouse_cursor` structure so the background GIF/SVG renderer draws the pointer at the correct cell.
 * If no mouse movement or click events occur for `> 3s`, the mouse cursor is automatically set to `None` to hide it from all outputs.
 
 ### 4. Mouse Movement Simplification (`MouseSegmentTracker`)
 To avoid writing thousands of individual high-frequency coordinates to the final `.tape` script, mouse movements are simplified geometrically:
 * **Collinearity validation:** Consecutive movements (`MouseMove`/`MouseDrag` actions) are buffered in a segment. For each new point, a distance formula checks if it lies within a `1.5` cell tolerance of the straight line segment between the start and end coordinates.
-* **Segment breaking:** A segment is flushed as a single tape event when collinearity is broken, when a pause of `> 1s` is detected, or when mouse button states change (e.g. click/release). This dramatically simplifies the output script.
+* **Segment breaking:** A segment is flushed as a single timed tape event (`MouseMove@<dur>` / `MouseDrag@<dur>`) when collinearity is broken, when a pause of `> 1s` is detected, or when mouse button states change.
 
 ### 5. Host Terminal Integration & Advanced Protocols
 To act as a standard multiplexer during interactive `evp record` sessions, `evp` manages the host terminal state and implements high-level terminal protocol integrations:
-* **RAII Capability Management (`TerminalCapabilityGuard`):** At startup, `evp` enables raw mode, alternate screen buffer, Kitty Keyboard enhancement flags (all progressive key flags), host mouse tracking capture, and bracketed paste mode. On program exit or panic, the guard automatically restores the host terminal to its previous state.
-* **Keyboard Forwarding:** All keystrokes (both press and release events) are parsed from the host terminal and routed through `libghostty`'s key encoder. `libghostty` filters out events that the inner PTY application did not explicitly request (e.g. release events). Only press events are buffered/recorded into the final `.tape` file.
-* **Bracketed Paste Mode:** Pasted text from the host terminal is intercepted via `crossterm` paste events, recorded as a single `Type` statement in the `.tape` file, and written directly to the PTY.
-* **Dynamic Resizing:** Resize events from the host terminal are matched dynamically, propagating the dimension changes to the virtual `Terminal`, the underlying PTY child process, and the Ratatui renderer viewport.
+* **RAII Capability Management (`TerminalCapabilityGuard`):** At startup, `evp` snapshots the original `/dev/tty` `termios` configuration before enabling raw mode, alternate screen, Kitty keyboard progressive enhancement (`DISAMBIGUATE_ESCAPE_CODES | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS`), SGR mouse tracking, and bracketed paste. On exit or panic, `Drop` pops protocol modes and restores the exact saved `termios` state.
+* **Keyboard Forwarding:** Keystrokes (press, repeat, and release) are routed through `libghostty_vt`'s key encoder (`KeyTranslator`), which honors the inner PTY application's active terminal modes. Only press/repeat events are recorded into the `.tape` file.
+* **Bracketed Paste Mode:** Pasted text from the host terminal is intercepted as a `termina::Event::Paste`, recorded as a `Type` statement in the `.tape` file, and forwarded to the PTY (wrapped in `\x1b[200~...\x1b[201~` when the guest has bracketed paste enabled).
+* **Locked Recording Geometry:** Host window resize events update the Ratatui host viewport, while keeping the recorded guest PTY `(cols, rows)` fixed so active background GIF/SVG renders retain consistent frame dimensions.
 
 ## Streaming pipeline
 
@@ -176,7 +180,7 @@ To act as a standard multiplexer during interactive `evp record` sessions, `evp`
 ### Channels
 
 Raw-frame consumer channels are bounded `crossbeam_channel`s with capacity `4096`
-([src/render_common.rs](src/render_common.rs)):
+([src/render_common.rs](../src/render_common.rs)):
 
 - `runner -> consumer`: PTY thread `try_send`s clones directly to each
   consumer; full or disconnected = drop that consumer forward.
@@ -197,10 +201,6 @@ let RendererHandle { tx, join } = self;
 drop(tx);                        // drop the clone exposed to the runner
 match join { RendererJoin::Gif(h) => h.join(), … }
 ```
-
-Gifski has the same shape internally: `writer.write()` blocks until the
-collector is dropped, so the gif worker spawns a writer thread, runs the
-collector loop, drops the collector, then joins the writer.
 
 ### libghostty thread safety
 
@@ -240,58 +240,80 @@ SVG never touch a full `Recording` during a streaming run; JSON builds the same
 intermediate `Recording` format in its own consumer thread because JSON output
 is that recording.
 
-### GIF path ([src/render_gif.rs](src/render_gif.rs))
+### GIF path ([src/render_gif.rs](../src/render_gif.rs))
 
 1. **Font + geometry**
-   - Load explicit `--font` path or fall back to the embedded JetBrainsMono
-     family (regular/bold/italic/bold-italic).
-   - Compute cell metrics from glyph advances (`M` width + scaled height).
+   - Resolve `Set FontFamily` / `Set Font` (embedded family alias, file path,
+     or system font) via `src/font.rs`, falling back to the embedded
+     JetBrainsMono Nerd Font Mono family + Noto/Unifont fallbacks.
+   - Compute CSS-compatible cell metrics (`M` advance + scaled line height).
 
-2. **Streaming worker**
-   - `gifski::new(Settings { … })` returns `(collector, writer)`.
-   - Spawn a writer thread that runs `writer.write(file, NoProgress)`.
+2. **Streaming 256-color delta worker**
+   - Construct a global 256-color palette interpolated in CIE Lab space from
+     the active terminal theme (`0..16` ANSI base16, `16..232` 6×6×6 Lab cube,
+     `232..254` grayscale ramp, `254` exact `MarginFill`, and `255`
+     `TRANSPARENT_COLOR_INDEX`).
    - In the worker thread, loop on `rx.recv()`:
-     - rasterize the frame into RGBA,
-     - skip if the buffer matches the previous (visually identical) frame,
-     - convert `t_ms` deltas to GIF centiseconds (clamped to viewer-safe
-       minimum),
-     - `collector.add_frame_rgba(idx, ImgVec, delay_seconds)`.
-   - When the channel closes, `drop(collector)` (signals EOF to gifski) and
-     join the writer thread. The writer's `write()` was already mid-flight
-     and now finishes the file.
+     - skip frames that are visually identical to the previous frame and fold
+       their elapsed duration into the pending frame's GIF centisecond delay,
+     - rasterize only dirty cells into an indexed buffer (`TRANSPARENT_COLOR_INDEX`
+       everywhere unchanged) while maintaining a full `composited_buf` of the
+       previous screen for accurate edge anti-aliasing,
+     - stream each frame directly into `gif::Encoder` with
+       `DisposalMethod::Keep`.
 
 3. **Rasterization details**
-   - Build an RGB canvas per frame.
-   - Paint default background, then per-cell background overrides.
-   - Draw text glyph outlines with alpha blending (`ab_glyph`), choosing
-     regular/bold/italic/bold-italic faces by style flag.
-   - Apply style flags: inverse swaps fg/bg, underline draws a 1px line near
-     cell bottom, bold uses the bold face when available else a +1px x
-     offset second pass.
-   - Cursor inverts the covered cell rectangle.
+   - Cache color-independent `ab_glyph` glyph coverage bitmaps (`GlyphCache`)
+     keyed by `(font_idx, glyph_id, scale_x, scale_y)`.
+   - Propagate dirtiness across wide-character (`2`-column) cell pairs and
+     render dirty cells in two passes — **Pass 1** paints cell backgrounds and
+     **Pass 2** composites foreground glyphs, underlines, and strikethroughs —
+     preventing adjacent backgrounds from clipping wide glyphs.
+   - Draw braille cells analytically as anti-aliased dots, stretch box-drawing
+     glyphs to cell boundaries, render window bar decorations (`Colorful` or
+     `Rings`) and mouse pointer/click/drag overlays, and mask rounded corners.
 
-### SVG path ([src/render_svg.rs](src/render_svg.rs))
+### SVG path ([src/render_svg.rs](../src/render_svg.rs))
 
-1. **Streaming worker**
-   - Mirrors the gif worker: bounded channel in, output file out.
-   - Frames are reconstructed/coalesced incrementally as they arrive — no
-     full `Recording` materialisation needed.
+1. **Frame collection & span extraction**
+   - The SVG worker receives `RawFrame`s over its bounded channel and buffers
+     them until the session ends (avoiding a separate `Recording` key/diff pass,
+     while giving the optimizer global visibility across the timeline).
+   - Consecutive frames are collapsed into time-bounded spans (`CellSpan`,
+     `CursorSpan`, `MouseSpan`, and `TitleSegment`), and row transitions are
+     split so typing animations on a row align cleanly without overlapping
+     lifetimes.
 
-2. **Document model**
-   - Static canvas background `<rect>`.
-   - One hidden `<g>` per unique frame containing background run rectangles,
-     coalesced text runs, and a cursor block.
+2. **Multi-pass DOM & SMIL optimization**
+   - Adjacent text cells with matching styles and timeframes are merged into
+     row-level `<text>` / `<tspan>` elements (`group_text_elements_by_row_and_time`,
+     `optimize_tspans`, `optimize_rows`, `group_text_elements_final`), with
+     trailing newlines appended so selecting and copying text from a playing
+     SVG in a browser preserves line breaks.
+   - Background rectangles are coalesced spatially and across vertical scroll
+     animations (`optimize_bg_rects`, `optimize_bg_rect_scroll`).
+   - Box-drawing, block-element, and braille characters are emitted as crisp
+     `<svg>` / `<path>` / `<rect>` / `<circle>` vector primitives paired with
+     invisible selectable text.
+   - Frequent colors are hoisted into compact CSS classes (`.c0`, `.c1`, …),
+     and `.svgz` outputs stream through `flate2::write::GzEncoder`.
 
-3. **Animation model (SMIL)**
-   - A dummy master timer `<animate id="t" repeatCount="indefinite"/>`.
-   - Each frame `<g>` uses `<set attributeName="visibility">` with begin/end
-     offsets relative to `t.begin`. Loops forever without JavaScript.
+3. **Font subsetting & animation model (SMIL)**
+   - Used characters per font face are subsetted into base64 WOFF2 `@font-face`
+     rules via `font-subset` (falling back to full-font embedding if font
+     permissions disallow subsetting, or omitting non-embeddable fonts).
+   - A root `<animate id="t" ... begin="0s;t.end"/>` element drives loop timing
+     without JavaScript; dynamic elements toggle visibility via `<set>` or
+     discrete `<animate>` keyTimes, while single-frame `Screenshot` SVGs omit
+     all SMIL elements.
 
 4. **Tradeoffs vs GIF**
-    - Pros: selectable/searchable text, crisp scaling, often much smaller.
-    - Cons: depends on browser font availability and SMIL support.
+    - Pros: selectable/searchable vector text, crisp scaling at any DPI,
+      self-contained subsetted WOFF2 fonts, and typically much smaller files.
+    - Cons: requires a viewer with SMIL animation support (all modern browsers;
+      note that GitHub `<img>` embeds disable text selection inside SVGs).
 
-### JSON path ([src/render_json.rs](src/render_json.rs))
+### JSON path ([src/render_json.rs](../src/render_json.rs))
 
 The JSON backend is a first-class renderer selected by `.json` outputs (e.g. via `--output demo.json`). It consumes dense `RawFrame`s on its own thread, folds them
 with the shared `RecordingBuilder`, then writes the pretty-printed
@@ -325,7 +347,7 @@ animate.
 
 ## Key translation
 
-VHS keys are turned into PTY bytes by [src/keys.rs](src/keys.rs), which
+VHS keys are turned into PTY bytes by [src/keys.rs](../src/keys.rs), which
 wraps libghostty's own `key::Encoder`. The encoder is refreshed from the
 terminal's mode state before every press (`set_options_from_terminal`) so
 DECCKM, modifyOtherKeys, kitty progressive enhancement etc. are honoured

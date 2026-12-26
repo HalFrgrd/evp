@@ -39,16 +39,18 @@ Sleep 500ms
     let mut temp_png = std::env::temp_dir();
     temp_png.push(format!("braille_test_frame_{}.png", std::process::id()));
 
-    let mut opts = RenderOptions::default();
-    opts.frame_style = FrameStyle {
-        canvas_width_px: None,
-        canvas_height_px: None,
-        padding_px: 0,
-        margin_px: 0,
-        margin_fill: [23, 23, 23],
-        window_bar: WindowBarStyle::None,
-        window_bar_size_px: 0,
-        border_radius_px: 0,
+    let opts = RenderOptions {
+        frame_style: FrameStyle {
+            canvas_width_px: None,
+            canvas_height_px: None,
+            padding_px: 0,
+            margin_px: 0,
+            margin_fill: [23, 23, 23],
+            window_bar: WindowBarStyle::None,
+            window_bar_size_px: 0,
+            border_radius_px: 0,
+        },
+        ..RenderOptions::default()
     };
 
     evp::render_gif::render_png_frame(&frame, &opts, &temp_png).expect("render PNG frame");

@@ -45,18 +45,18 @@ fn map_termina_key(event: termina::event::KeyEvent) -> Option<(NamedKey, ModSet)
         termina::event::KeyCode::PageDown => NamedKey::PageDown,
         termina::event::KeyCode::Home => NamedKey::Home,
         termina::event::KeyCode::End => NamedKey::End,
-        termina::event::KeyCode::F(1) => NamedKey::F1,
-        termina::event::KeyCode::F(2) => NamedKey::F2,
-        termina::event::KeyCode::F(3) => NamedKey::F3,
-        termina::event::KeyCode::F(4) => NamedKey::F4,
-        termina::event::KeyCode::F(5) => NamedKey::F5,
-        termina::event::KeyCode::F(6) => NamedKey::F6,
-        termina::event::KeyCode::F(7) => NamedKey::F7,
-        termina::event::KeyCode::F(8) => NamedKey::F8,
-        termina::event::KeyCode::F(9) => NamedKey::F9,
-        termina::event::KeyCode::F(10) => NamedKey::F10,
-        termina::event::KeyCode::F(11) => NamedKey::F11,
-        termina::event::KeyCode::F(12) => NamedKey::F12,
+        termina::event::KeyCode::Function(1) => NamedKey::F1,
+        termina::event::KeyCode::Function(2) => NamedKey::F2,
+        termina::event::KeyCode::Function(3) => NamedKey::F3,
+        termina::event::KeyCode::Function(4) => NamedKey::F4,
+        termina::event::KeyCode::Function(5) => NamedKey::F5,
+        termina::event::KeyCode::Function(6) => NamedKey::F6,
+        termina::event::KeyCode::Function(7) => NamedKey::F7,
+        termina::event::KeyCode::Function(8) => NamedKey::F8,
+        termina::event::KeyCode::Function(9) => NamedKey::F9,
+        termina::event::KeyCode::Function(10) => NamedKey::F10,
+        termina::event::KeyCode::Function(11) => NamedKey::F11,
+        termina::event::KeyCode::Function(12) => NamedKey::F12,
         termina::event::KeyCode::Modifier(m) => match m {
             termina::event::ModifierKeyCode::LeftShift
             | termina::event::ModifierKeyCode::RightShift => NamedKey::Shift,
@@ -658,8 +658,8 @@ pub fn record(
     // Disambiguate escape codes and alternate keys without requesting
     // standalone modifier key-events (`REPORT_ALL_KEYS_AS_ESCAPE_CODES`),
     // avoiding spurious `Shift`/`Ctrl` commands in recorded `.tape` scripts.
-    let flags = KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES
-        | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
+    let flags =
+        KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
     write!(
         host_terminal,
         "{}",

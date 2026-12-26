@@ -400,7 +400,10 @@ fn find_embedded_fallback_by_name(spec: &str) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-fn append_embedded_fallbacks(fonts: &mut Vec<FontInfo>, skip_embedded_idx: Option<usize>) -> Vec<usize> {
+fn append_embedded_fallbacks(
+    fonts: &mut Vec<FontInfo>,
+    skip_embedded_idx: Option<usize>,
+) -> Vec<usize> {
     let mut indices = Vec::new();
     for (i, emb) in EMBEDDED_FONTS.iter().enumerate().skip(4) {
         if Some(i) == skip_embedded_idx {
@@ -422,8 +425,8 @@ fn append_embedded_fallbacks(fonts: &mut Vec<FontInfo>, skip_embedded_idx: Optio
 }
 
 fn decode_custom_font_bytes(raw_bytes: Vec<u8>, label: &str) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let looks_woff2 = raw_bytes.starts_with(b"wOF2")
-        || label.to_ascii_lowercase().ends_with(".woff2");
+    let looks_woff2 =
+        raw_bytes.starts_with(b"wOF2") || label.to_ascii_lowercase().ends_with(".woff2");
     if looks_woff2 {
         let ttf = convert_woff2_to_ttf(&mut std::io::Cursor::new(&raw_bytes))
             .map_err(|e| anyhow!("failed to decompress WOFF2 font '{label}': {e:?}"))?;
@@ -519,14 +522,9 @@ fn search_font_in_dir(
         if !matches!(ext.as_str(), "ttf" | "otf" | "woff2") {
             continue;
         }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let stem_key = normalize_font_key(stem);
-        let stripped_regular = stem_key
-            .strip_suffix("regular")
-            .unwrap_or(&stem_key);
+        let stripped_regular = stem_key.strip_suffix("regular").unwrap_or(&stem_key);
         if stem_key == target_key || stripped_regular == target_key {
             return Some(path);
         }
@@ -578,8 +576,8 @@ pub fn load_font_family(spec: Option<&str>) -> Result<LoadedFontFamily> {
         return load_default_cached();
     }
 
-    if let Some(emb_idx) =
-        find_embedded_fallback_by_name(raw_spec).or_else(|| find_embedded_fallback_by_name(first_candidate))
+    if let Some(emb_idx) = find_embedded_fallback_by_name(raw_spec)
+        .or_else(|| find_embedded_fallback_by_name(first_candidate))
     {
         let emb = &EMBEDDED_FONTS[emb_idx];
         let mut fonts = vec![FontInfo {

@@ -612,6 +612,7 @@ pub struct TSpan {
 }
 
 impl TSpan {
+    #[allow(clippy::too_many_arguments)]
     fn to_svg_string(
         &self,
         color_classes: &HashMap<[u8; 3], String>,
@@ -1086,7 +1087,7 @@ fn get_box_drawing_path(
         )),
 
         // Fractional blocks (Lower)
-        ' ' => Some(format!(
+        '▁' => Some(format!(
             r#"<rect x="0" y="{y}" width="{cell_w}" height="{h}" stroke="none"/>"#,
             y = cell_h - cell_h / 8.0,
             h = cell_h / 8.0
@@ -1269,12 +1270,9 @@ fn render_box_drawing_shape_group(
         if ch == '\n' || ch == '\r' {
             continue;
         }
-        if let Some(shape_xml) = get_box_drawing_path(ch, cell_w, cell_h, lw, hw, d_off, r) {
-            shapes.push((coord_idx, shape_xml));
-            coord_idx += 1;
-        } else {
-            return None; // If any character is not supported, we fall back to text rendering
-        }
+        let shape_xml = get_box_drawing_path(ch, cell_w, cell_h, lw, hw, d_off, r)?;
+        shapes.push((coord_idx, shape_xml));
+        coord_idx += 1;
     }
 
     let is_tspan_static = is_static(tspan.start_ms, tspan.end_ms, total_ms);
@@ -1471,7 +1469,7 @@ impl TextElement {
                     let mut opt = String::new();
                     opt.push_str(&tag[..idx]);
                     opt.push_str(r#" class="h""#);
-                    opt.push_str(">");
+                    opt.push('>');
                     let set_str = visibility_set(self.start_ms, self.end_ms, total_ms);
                     opt.push_str(&set_str);
                     opt.push_str(&tag[idx + 1..]);
@@ -2504,11 +2502,13 @@ pub fn group_text_elements_by_row_and_time(elements: &mut Vec<TextElement>) {
 
     let mut merged: Vec<TextElement> = Vec::new();
     for mut te in std::mem::take(elements) {
-        if let Some(last) = merged.last_mut() {
-            if last.y == te.y && last.start_ms == te.start_ms && last.end_ms == te.end_ms {
-                last.tspans.append(&mut te.tspans);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && last.y == te.y
+            && last.start_ms == te.start_ms
+            && last.end_ms == te.end_ms
+        {
+            last.tspans.append(&mut te.tspans);
+            continue;
         }
         merged.push(te);
     }
@@ -2527,28 +2527,27 @@ pub fn optimize_bg_rect_scroll(bg_rects: &mut Vec<BgRect>) {
                 && bg_rects[i].h == bg_rects[j].h
                 && bg_rects[i].fill == bg_rects[j].fill
                 && bg_rects[i].clip_path == bg_rects[j].clip_path
+                && bg_rects[i].end_ms == bg_rects[j].start_ms
             {
-                if bg_rects[i].end_ms == bg_rects[j].start_ms {
-                    let r2_y = bg_rects[j].y;
-                    let r2_start = bg_rects[j].start_ms;
-                    let r2_end = bg_rects[j].end_ms;
+                let r2_y = bg_rects[j].y;
+                let r2_start = bg_rects[j].start_ms;
+                let r2_end = bg_rects[j].end_ms;
 
-                    let r1 = &mut bg_rects[i];
-                    r1.end_ms = r2_end;
-                    if let Some(ref mut anim) = r1.y_animation {
-                        anim.segments.push((r2_y, r2_start));
-                        anim.dur_ms = r2_end - anim.begin_ms;
-                    } else {
-                        r1.y_animation = Some(YAnimation {
-                            begin_ms: r1.start_ms,
-                            segments: vec![(r1.y, r1.start_ms), (r2_y, r2_start)],
-                            dur_ms: r2_end - r1.start_ms,
-                        });
-                    }
-                    bg_rects.remove(j);
-                    merged = true;
-                    break;
+                let r1 = &mut bg_rects[i];
+                r1.end_ms = r2_end;
+                if let Some(ref mut anim) = r1.y_animation {
+                    anim.segments.push((r2_y, r2_start));
+                    anim.dur_ms = r2_end - anim.begin_ms;
+                } else {
+                    r1.y_animation = Some(YAnimation {
+                        begin_ms: r1.start_ms,
+                        segments: vec![(r1.y, r1.start_ms), (r2_y, r2_start)],
+                        dur_ms: r2_end - r1.start_ms,
+                    });
                 }
+                bg_rects.remove(j);
+                merged = true;
+                break;
             }
         }
         if !merged {
@@ -2573,18 +2572,17 @@ pub fn optimize_bg_rects(bg_rects: &mut Vec<BgRect>) {
 
     let mut merged: Vec<BgRect> = Vec::new();
     for rect in std::mem::take(bg_rects) {
-        if let Some(last) = merged.last_mut() {
-            if last.y == rect.y
-                && last.h == rect.h
-                && last.fill == rect.fill
-                && last.start_ms == rect.start_ms
-                && last.end_ms == rect.end_ms
-                && last.clip_path == rect.clip_path
-                && last.x + last.w == rect.x
-            {
-                last.w += rect.w;
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && last.y == rect.y
+            && last.h == rect.h
+            && last.fill == rect.fill
+            && last.start_ms == rect.start_ms
+            && last.end_ms == rect.end_ms
+            && last.clip_path == rect.clip_path
+            && last.x + last.w == rect.x
+        {
+            last.w += rect.w;
+            continue;
         }
         merged.push(rect);
     }
@@ -2598,37 +2596,37 @@ pub fn optimize_rows(elements: &mut Vec<TextElement>) {
     while i < elements.len() {
         let mut merged = false;
         for j in (i + 1)..elements.len() {
-            if elements[i].content_equals(&elements[j]) {
-                if elements[i].end_ms == elements[j].start_ms {
-                    let el2_y = elements[j].y;
-                    let el2_start = elements[j].start_ms;
-                    let el2_end = elements[j].end_ms;
+            if elements[i].content_equals(&elements[j])
+                && elements[i].end_ms == elements[j].start_ms
+            {
+                let el2_y = elements[j].y;
+                let el2_start = elements[j].start_ms;
+                let el2_end = elements[j].end_ms;
 
-                    let el1 = &mut elements[i];
-                    let el1_old_end = el1.end_ms;
-                    el1.end_ms = el2_end;
+                let el1 = &mut elements[i];
+                let el1_old_end = el1.end_ms;
+                el1.end_ms = el2_end;
 
-                    // Extend end_ms of any tspans that were active at the end of the previous phase
-                    for tspan in &mut el1.tspans {
-                        if tspan.end_ms == el1_old_end {
-                            tspan.end_ms = el2_end;
-                        }
+                // Extend end_ms of any tspans that were active at the end of the previous phase
+                for tspan in &mut el1.tspans {
+                    if tspan.end_ms == el1_old_end {
+                        tspan.end_ms = el2_end;
                     }
-
-                    if let Some(ref mut anim) = el1.y_animation {
-                        anim.segments.push((el2_y, el2_start));
-                        anim.dur_ms = el2_end - anim.begin_ms;
-                    } else {
-                        el1.y_animation = Some(YAnimation {
-                            begin_ms: el1.start_ms,
-                            segments: vec![(el1.y, el1.start_ms), (el2_y, el2_start)],
-                            dur_ms: el2_end - el1.start_ms,
-                        });
-                    }
-                    elements.remove(j);
-                    merged = true;
-                    break;
                 }
+
+                if let Some(ref mut anim) = el1.y_animation {
+                    anim.segments.push((el2_y, el2_start));
+                    anim.dur_ms = el2_end - anim.begin_ms;
+                } else {
+                    el1.y_animation = Some(YAnimation {
+                        begin_ms: el1.start_ms,
+                        segments: vec![(el1.y, el1.start_ms), (el2_y, el2_start)],
+                        dur_ms: el2_end - el1.start_ms,
+                    });
+                }
+                elements.remove(j);
+                merged = true;
+                break;
             }
         }
         if !merged {
@@ -2656,13 +2654,14 @@ pub fn group_text_elements_final(elements: &mut Vec<TextElement>) {
 
     let mut merged: Vec<TextElement> = Vec::new();
     for mut te in std::mem::take(elements) {
-        if let Some(last) = merged.last_mut() {
-            if last.y == te.y && last.y_animation == te.y_animation {
-                last.start_ms = last.start_ms.min(te.start_ms);
-                last.end_ms = last.end_ms.max(te.end_ms);
-                last.tspans.append(&mut te.tspans);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && last.y == te.y
+            && last.y_animation == te.y_animation
+        {
+            last.start_ms = last.start_ms.min(te.start_ms);
+            last.end_ms = last.end_ms.max(te.end_ms);
+            last.tspans.append(&mut te.tspans);
+            continue;
         }
         merged.push(te);
     }
@@ -2809,18 +2808,17 @@ fn render_from_frames(
     }
 
     // Flush remaining spans.
-    for idx in 0..num_cells {
-        let (ref visual, start_ms, default_bg) = current[idx];
-        if !visual.is_blank(default_bg) {
+    for (idx, (visual, start_ms, default_bg)) in current.iter().enumerate().take(num_cells) {
+        if !visual.is_blank(*default_bg) {
             let row = (idx / cols as usize) as u16;
             let col = (idx % cols as usize) as u16;
             cell_spans.push(CellSpan {
                 row,
                 col,
-                start_ms,
+                start_ms: *start_ms,
                 end_ms: total_ms,
                 visual: visual.clone(),
-                default_bg,
+                default_bg: *default_bg,
             });
         }
     }
@@ -2998,11 +2996,11 @@ fn render_from_frames(
         opts.font_family.clone()
     };
 
-    if let Some(ref path) = opts.font_path {
-        if let Ok(loaded) = load_font_family(Some(path)) {
-            let primary = &loaded.font_set.fonts[loaded.font_set.regular[0]];
-            font_family = format!("'{}', {}", primary.family_name, font_family);
-        }
+    if let Some(ref path) = opts.font_path
+        && let Ok(loaded) = load_font_family(Some(path))
+    {
+        let primary = &loaded.font_set.fonts[loaded.font_set.regular[0]];
+        font_family = format!("'{}', {}", primary.family_name, font_family);
     }
 
     let cell_w = cfg.cell_width_px.max(1);
@@ -3043,7 +3041,7 @@ fn render_from_frames(
             start_ms: span.start_ms,
             end_ms: span.end_ms,
             clip_path: if cfg.frame_style.border_radius_px > 0 {
-                Some("url(#frame-clip)".to_string())
+                Some("frame-clip".to_string())
             } else {
                 None
             },
@@ -3182,6 +3180,10 @@ fn render_from_frames(
         } else {
             cfg.frame_x + gap
         };
+        let is_rings = matches!(
+            style,
+            crate::style::WindowBarStyle::Rings | crate::style::WindowBarStyle::RingsRight
+        );
         let cy = cfg.frame_y + cfg.bar_h / 2;
         for (idx, color) in [[255, 95, 86], [255, 189, 46], [39, 201, 63]]
             .iter()
@@ -3192,8 +3194,8 @@ fn render_from_frames(
                 cx,
                 cy,
                 r: radius,
-                fill: Some(*color),
-                stroke: None,
+                fill: if is_rings { None } else { Some(*color) },
+                stroke: if is_rings { Some(*color) } else { None },
             });
         }
     }
@@ -3209,32 +3211,32 @@ fn render_from_frames(
     } else if !frames.is_empty() {
         let mut current_title = frames[0].title.as_deref().map(|s| s.to_string());
         let mut start_ms = 0u32;
-        for i in 1..frames.len() {
-            let frame_title = frames[i].title.as_deref().map(|s| s.to_string());
+        for frame in frames.iter().skip(1) {
+            let frame_title = frame.title.as_deref().map(|s| s.to_string());
             if frame_title != current_title {
-                let end_ms = frames[i].t_ms;
-                if let Some(ref title) = current_title {
-                    if !title.is_empty() {
-                        title_segments.push(TitleSegment {
-                            title: title.clone(),
-                            start_ms,
-                            end_ms,
-                        });
-                    }
+                let end_ms = frame.t_ms;
+                if let Some(ref title) = current_title
+                    && !title.is_empty()
+                {
+                    title_segments.push(TitleSegment {
+                        title: title.clone(),
+                        start_ms,
+                        end_ms,
+                    });
                 }
                 current_title = frame_title;
                 start_ms = end_ms;
             }
         }
         let end_ms = total_ms;
-        if let Some(ref title) = current_title {
-            if !title.is_empty() {
-                title_segments.push(TitleSegment {
-                    title: title.clone(),
-                    start_ms,
-                    end_ms,
-                });
-            }
+        if let Some(ref title) = current_title
+            && !title.is_empty()
+        {
+            title_segments.push(TitleSegment {
+                title: title.clone(),
+                start_ms,
+                end_ms,
+            });
         }
     }
 
@@ -3305,6 +3307,10 @@ fn run_svg_stream_worker(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svgz"));
 
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory for {}", out.display()))?;
+    }
     let mut file = File::create(&out).with_context(|| format!("create {}", out.display()))?;
     if is_svgz {
         let mut encoder = GzEncoder::new(file, Compression::best());
@@ -3554,8 +3560,10 @@ mod tests {
     #[test]
     fn test_no_system_fonts_validation() {
         let mut rec = synth_recording();
-        let mut opts = SvgOptions::default();
-        opts.no_system_fonts = true;
+        let opts = SvgOptions {
+            no_system_fonts: true,
+            ..SvgOptions::default()
+        };
         let result = render_svg_to_string(&rec, &opts);
         assert!(result.is_ok());
         let svg = result.unwrap();

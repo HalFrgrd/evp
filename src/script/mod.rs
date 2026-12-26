@@ -158,7 +158,8 @@ pub fn write_tape_script(
                     && let NamedKey::Char(c) = key.key
                     && (matches!(c, '+' | '@' | '#' | '"' | '\'' | '`') || c.is_whitespace())
                 {
-                    let repeated: String = std::iter::repeat_n(c, (*count).max(1) as usize).collect();
+                    let repeated: String =
+                        std::iter::repeat_n(c, (*count).max(1) as usize).collect();
                     write_type_line(&mut tape_content, &repeated, Duration::from_millis(50));
                     continue;
                 }
@@ -270,10 +271,8 @@ pub fn write_tape_script(
                 }
             }
             Event::Click { col, row, mods, .. } => {
-                tape_content.push_str(&format!(
-                    "{}Click {col} {row}\n",
-                    format_mods_prefix(*mods),
-                ));
+                tape_content
+                    .push_str(&format!("{}Click {col} {row}\n", format_mods_prefix(*mods),));
             }
             Event::RightClick { col, row, mods, .. } => {
                 tape_content.push_str(&format!(
@@ -355,11 +354,7 @@ pub fn write_tape_script(
                     WaitScope::Line => "Wait+Line",
                     WaitScope::Screen => "Wait+Screen",
                 };
-                tape_content.push_str(&format!(
-                    "{cmd}@{}ms /{}/\n",
-                    timeout.as_millis(),
-                    pattern
-                ));
+                tape_content.push_str(&format!("{cmd}@{}ms /{}/\n", timeout.as_millis(), pattern));
             }
             Event::MouseInput { .. } => {}
         }

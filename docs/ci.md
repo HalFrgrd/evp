@@ -10,7 +10,7 @@ You can run `evp` directly in your GitHub Actions workflows to automate renderin
 
 ```yaml
 - name: Render tape script
-  uses: HalFrgrd/evp@v0.15.0 # Replace with the desired release tag
+  uses: HalFrgrd/evp@v0.20.0 # Replace with the desired release tag
   with:
     script: demo.tape
     output: demo.gif
@@ -44,6 +44,6 @@ For custom environments, you can use the pre-built static binaries in your own m
 ```dockerfile
 FROM ghcr.io/halfrgrd/evp:latest AS evp
 FROM ubuntu:latest
-COPY --from=evp /usr/local/bin/evp /usr/local/bin/evp
+COPY --from=evp /usr/bin/evp /usr/local/bin/evp
 # Add other dependencies and your script...
 ```
