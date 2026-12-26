@@ -1566,6 +1566,7 @@ pub struct SvgDoc {
     pub frame_bg_h: u32,
     pub frame_bg_fill: [u8; 3],
     pub frame_clip_path: Option<(u32, u32, u32, u32, u32)>, // x, y, w, h, radius
+    pub window_shadow: bool,
     pub window_bar_circles: Vec<WindowBarCircle>,
     pub master_timer_dur: f32,
     pub bg_rects: Vec<BgRect>,
@@ -2120,6 +2121,7 @@ impl SvgDoc {
 
         // Canvas/Frame background optimization
         let needs_canvas_bg = self.frame_clip_path.is_some()
+            || self.window_shadow
             || self.frame_bg_x != 0
             || self.frame_bg_y != 0
             || self.frame_bg_w != self.canvas_w
@@ -2136,11 +2138,20 @@ impl SvgDoc {
             ));
         }
 
-        // Clip path
-        if let Some((x, y, w, h, r)) = self.frame_clip_path {
-            s.push_str(&format!(
-                r#"<defs><clipPath id="frame-clip"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" ry="{r}"/></clipPath></defs>"#,
-            ));
+        // Defs (clip path and/or floating drop shadow filter)
+        if self.frame_clip_path.is_some() || self.window_shadow {
+            s.push_str("<defs>");
+            if let Some((x, y, w, h, r)) = self.frame_clip_path {
+                s.push_str(&format!(
+                    r#"<clipPath id="frame-clip"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" ry="{r}"/></clipPath>"#,
+                ));
+            }
+            if self.window_shadow {
+                s.push_str(
+                    r##"<filter id="window-shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.45"/></filter>"##,
+                );
+            }
+            s.push_str("</defs>");
         }
 
         // Frame background (formatted dynamically to omit x=0 and y=0 if they are zero)
@@ -2153,11 +2164,31 @@ impl SvgDoc {
         }
         frame_bg_attrs.push(format!(r#"width="{}""#, self.frame_bg_w));
         frame_bg_attrs.push(format!(r#"height="{}""#, self.frame_bg_h));
+        if let Some((_, _, _, _, r)) = self.frame_clip_path {
+            frame_bg_attrs.push(format!(r#"rx="{r}" ry="{r}""#));
+        }
         frame_bg_attrs.push(format!(r#"fill="{}""#, rgb_hex(self.frame_bg_fill)));
-        if self.frame_clip_path.is_some() {
+        if self.window_shadow {
+            frame_bg_attrs.push(r#"filter="url(#window-shadow)""#.to_string());
+        } else if self.frame_clip_path.is_some() {
             frame_bg_attrs.push(r#"clip-path="url(#frame-clip)""#.to_string());
         }
         s.push_str(&format!("<rect {}/>\n", frame_bg_attrs.join(" ")));
+
+        if self.window_shadow {
+            let rx_attr = self
+                .frame_clip_path
+                .map(|(_, _, _, _, r)| format!(r#" rx="{r}" ry="{r}""#))
+                .unwrap_or_default();
+            let rx_x = self.frame_bg_x as f32 + 0.5;
+            let rx_y = self.frame_bg_y as f32 + 0.5;
+            let rx_w = (self.frame_bg_w as f32 - 1.0).max(0.0);
+            let rx_h = (self.frame_bg_h as f32 - 1.0).max(0.0);
+            s.push_str(&format!(
+                r##"<rect x="{rx_x}" y="{rx_y}" width="{rx_w}" height="{rx_h}"{rx_attr} fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+"##
+            ));
+        }
 
         // Window bar circles
         for circle in &self.window_bar_circles {
@@ -2172,7 +2203,16 @@ impl SvgDoc {
                 .window_bar_font_size
                 .unwrap_or_else(|| (self.bar_h as f32 * 0.535).max(12.0));
             let ff_attr = if let Some(ref ff) = self.window_bar_font_family {
-                format!(r#" font-family="{}""#, escape_attr(ff))
+                let resolved = load_font_family(Some(ff))
+                    .ok()
+                    .map(|l| l.font_set.fonts[l.font_set.regular[0]].family_name.clone());
+                let stack = match resolved {
+                    Some(name) if !name.eq_ignore_ascii_case(ff) => {
+                        format!("'{name}', '{ff}', ui-monospace, monospace")
+                    }
+                    _ => format!("'{ff}', ui-monospace, monospace"),
+                };
+                format!(r#" font-family="{}""#, escape_attr(&stack))
             } else {
                 String::new()
             };
@@ -3265,6 +3305,7 @@ fn render_from_frames(
         } else {
             None
         },
+        window_shadow: cfg.frame_style.window_shadow,
         window_bar_circles,
         master_timer_dur: total_s,
         cols: cols as u32,

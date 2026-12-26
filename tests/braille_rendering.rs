@@ -49,6 +49,7 @@ Sleep 500ms
             window_bar: WindowBarStyle::None,
             window_bar_size_px: 0,
             border_radius_px: 0,
+            window_shadow: false,
         },
         ..RenderOptions::default()
     };

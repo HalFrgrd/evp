@@ -595,6 +595,7 @@ fn apply_set(rest: &[String], s: &mut Settings) -> Result<()> {
             s.window_bar_font_size = Some(parse_positive_f32(&set_scalar_strict(rest, key)?, key)?);
         }
         "BorderRadius" => s.border_radius = set_scalar_strict(rest, key)?.parse()?,
+        "WindowShadow" => s.window_shadow = set_scalar_strict(rest, key)?.parse()?,
         "LineHeight" => s.line_height = parse_positive_f32(&set_scalar_strict(rest, key)?, key)?,
         "Framerate" | "FrameRate" | "FPS" => {
             let fps: u32 = set_scalar_strict(rest, key)?.parse()?;
@@ -1688,5 +1689,36 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn window_shadow_setting_parses() {
+        let s = parse(
+            r#"
+Output out.gif
+Set WindowBar Colorful
+Set BorderRadius 12
+Set WindowShadow true
+"#,
+        )
+        .unwrap();
+        assert_eq!(s.settings.window_bar, WindowBarStyle::Colorful);
+        assert_eq!(s.settings.border_radius, 12);
+        assert!(s.settings.window_shadow);
+    }
+
+    #[test]
+    fn readme_reference_script_parses_cleanly() {
+        // Every non-Source line in README.md's START_REF_SCRIPT block must stay
+        // valid `.tape` syntax so the documented reference never drifts.
+        let filtered: String = crate::script::REF_SCRIPT
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("Source "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = parse(&filtered).expect("README.md reference script must parse cleanly");
+        assert!(parsed.settings.window_shadow);
+        assert_eq!(parsed.settings.border_radius, 12);
+        assert_eq!(parsed.settings.window_bar, WindowBarStyle::Colorful);
     }
 }

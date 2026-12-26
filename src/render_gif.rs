@@ -254,6 +254,7 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         opts.theme.foreground_rgb()?,
         opts.frame_style.margin_fill,
         opts.frame_style.window_bar,
+        opts.frame_style.window_shadow,
     );
     let title_font_set = if let Some(ref path) = opts.window_bar_font_family {
         load_font_family(Some(path))
@@ -322,6 +323,7 @@ fn run_gif_stream_worker(
         fg,
         cfg.frame_style.margin_fill,
         cfg.frame_style.window_bar,
+        cfg.frame_style.window_shadow,
     );
 
     let mut flattened_palette = [0u8; 768];
@@ -579,6 +581,9 @@ fn rasterize_raw_frame_idx(
             cfg.canvas_h,
             margin_idx,
         );
+        if cfg.frame_style.window_shadow && cfg.frame_style.margin_px > 0 {
+            draw_window_shadow_idx(buf, cfg, margin_idx, palette);
+        }
         fill_rect_idx(
             buf,
             cfg.canvas_w,
@@ -635,7 +640,7 @@ fn rasterize_raw_frame_idx(
                         let i = (py * cfg.canvas_w + px) as usize;
                         if i < buf.len() {
                             if is_margin {
-                                buf[i] = margin_idx;
+                                buf[i] = margin_pixel_idx(px, py, cfg, margin_idx, palette);
                             } else {
                                 // Check if this pixel is outside the terminal cells area
                                 let in_cells = px >= cfg.content_x
@@ -1027,8 +1032,184 @@ fn rasterize_raw_frame_idx(
             cfg,
             cfg.frame_style.border_radius_px,
             margin_idx,
+            palette,
             prev.is_some(),
         );
+    }
+
+    if cfg.frame_style.window_shadow && prev.is_none() {
+        draw_window_rim_idx(buf, cfg, curr.default_bg, palette);
+    }
+}
+
+fn blend_rgb(fg: [u8; 3], bg: [u8; 3], alpha: f32) -> [u8; 3] {
+    [
+        (fg[0] as f32 * alpha + bg[0] as f32 * (1.0 - alpha))
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (fg[1] as f32 * alpha + bg[1] as f32 * (1.0 - alpha))
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (fg[2] as f32 * alpha + bg[2] as f32 * (1.0 - alpha))
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn rounded_rect_sdf(px: u32, py: u32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let qx = (px as f32 + 0.5 - cx).abs() - (hw - r);
+    let qy = (py as f32 + 0.5 - cy).abs() - (hh - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn margin_pixel_idx(
+    px: u32,
+    py: u32,
+    cfg: ViewportConfig,
+    margin_idx: u8,
+    palette: &[[u8; 3]; 256],
+) -> u8 {
+    if !cfg.frame_style.window_shadow || cfg.frame_style.margin_px == 0 {
+        return margin_idx;
+    }
+    let margin = cfg.frame_style.margin_px as f32;
+    let dy = (margin * 0.25).clamp(4.0, 12.0);
+    let blur = (margin * 0.72).clamp(10.0, 32.0);
+    let r = cfg
+        .frame_style
+        .border_radius_px
+        .min(cfg.frame_w / 2)
+        .min(cfg.frame_h / 2) as f32;
+    let d = rounded_rect_sdf(
+        px,
+        py,
+        cfg.frame_x as f32,
+        cfg.frame_y as f32 + dy,
+        cfg.frame_w as f32,
+        cfg.frame_h as f32,
+        r,
+    );
+    if d >= blur {
+        return margin_idx;
+    }
+    let t = (1.0 - d.max(0.0) / blur).clamp(0.0, 1.0);
+    // 4x4 Bayer ordered dithering dissolves the 5 shadow palette steps into a
+    // smooth Gaussian-like gradient with zero frame-to-frame flicker.
+    const BAYER4: [[f32; 4]; 4] = [
+        [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
+        [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
+        [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
+        [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
+    ];
+    let dither = (BAYER4[(py & 3) as usize][(px & 3) as usize] - 0.5) * 0.085;
+    let alpha = (0.46 * t * t + dither).clamp(0.0, 0.46);
+    let rgb = blend_rgb([0, 0, 0], cfg.frame_style.margin_fill, alpha);
+    find_closest_color(rgb, palette)
+}
+
+fn draw_window_shadow_idx(
+    buf: &mut [u8],
+    cfg: ViewportConfig,
+    margin_idx: u8,
+    palette: &[[u8; 3]; 256],
+) {
+    let margin = cfg.frame_style.margin_px as f32;
+    let dy = (margin * 0.25).clamp(4.0, 12.0);
+    let blur = (margin * 0.72).clamp(10.0, 32.0);
+    let x0 = ((cfg.frame_x as f32 - blur).floor().max(0.0)) as u32;
+    let x1 =
+        ((cfg.frame_x as f32 + cfg.frame_w as f32 + blur).ceil()).min(cfg.canvas_w as f32) as u32;
+    let y0 = ((cfg.frame_y as f32 + dy - blur).floor().max(0.0)) as u32;
+    let y1 = ((cfg.frame_y as f32 + cfg.frame_h as f32 + dy + blur).ceil()).min(cfg.canvas_h as f32)
+        as u32;
+
+    for py in y0..y1 {
+        for px in x0..x1 {
+            // Skip interior of frame rect (painted immediately after).
+            if px >= cfg.frame_x
+                && px < cfg.frame_x + cfg.frame_w
+                && py >= cfg.frame_y
+                && py < cfg.frame_y + cfg.frame_h
+            {
+                continue;
+            }
+            let idx = (py * cfg.canvas_w + px) as usize;
+            if idx < buf.len() {
+                buf[idx] = margin_pixel_idx(px, py, cfg, margin_idx, palette);
+            }
+        }
+    }
+}
+
+fn draw_window_rim_idx(
+    buf: &mut [u8],
+    cfg: ViewportConfig,
+    default_bg: [u8; 3],
+    palette: &[[u8; 3]; 256],
+) {
+    let r = cfg
+        .frame_style
+        .border_radius_px
+        .min(cfg.frame_w / 2)
+        .min(cfg.frame_h / 2) as f32;
+    let rim_idx = find_closest_color(blend_rgb([255, 255, 255], default_bg, 0.15), palette);
+    let x0 = cfg.frame_x;
+    let x1 = cfg.frame_x + cfg.frame_w;
+    let y0 = cfg.frame_y;
+    let y1 = cfg.frame_y + cfg.frame_h;
+    let r_u = r.ceil() as u32;
+
+    // Straight edge segments (top, bottom, left, right).
+    for x in (x0 + r_u)..x1.saturating_sub(r_u) {
+        for y in [y0, y1.saturating_sub(1)] {
+            let i = (y * cfg.canvas_w + x) as usize;
+            if i < buf.len() {
+                buf[i] = rim_idx;
+            }
+        }
+    }
+    for y in (y0 + r_u)..y1.saturating_sub(r_u) {
+        for x in [x0, x1.saturating_sub(1)] {
+            let i = (y * cfg.canvas_w + x) as usize;
+            if i < buf.len() {
+                buf[i] = rim_idx;
+            }
+        }
+    }
+
+    // Rounded corner rim arcs.
+    if r_u > 0 {
+        let x_left = (x0, (x0 + r_u + 1).min(x1));
+        let x_right = (x1.saturating_sub(r_u + 1), x1);
+        let y_top = (y0, (y0 + r_u + 1).min(y1));
+        let y_bottom = (y1.saturating_sub(r_u + 1), y1);
+        for (cy0, cy1) in [y_top, y_bottom] {
+            for (cx0, cx1) in [x_left, x_right] {
+                for py in cy0..cy1 {
+                    for px in cx0..cx1 {
+                        let d = rounded_rect_sdf(
+                            px,
+                            py,
+                            cfg.frame_x as f32,
+                            cfg.frame_y as f32,
+                            cfg.frame_w as f32,
+                            cfg.frame_h as f32,
+                            r,
+                        );
+                        if (-1.15..=0.0).contains(&d) {
+                            let i = (py * cfg.canvas_w + px) as usize;
+                            if i < buf.len() {
+                                buf[i] = rim_idx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1440,6 +1621,7 @@ fn mask_outside_rounded_rect_idx(
     cfg: ViewportConfig,
     radius: u32,
     margin_idx: u8,
+    palette: &[[u8; 3]; 256],
     only_modified: bool,
 ) {
     let r = radius.min(cfg.frame_w / 2).min(cfg.frame_h / 2);
@@ -1459,7 +1641,7 @@ fn mask_outside_rounded_rect_idx(
                     if !inside_rounded_rect(x, y, cfg, radius_i64) {
                         let i = (y * w + x) as usize;
                         if i < buf.len() && (!only_modified || buf[i] != TRANSPARENT_COLOR_INDEX) {
-                            buf[i] = margin_idx;
+                            buf[i] = margin_pixel_idx(x, y, cfg, margin_idx, palette);
                         }
                     }
                 }
@@ -1590,6 +1772,7 @@ fn generate_256_palette(
     fg: [u8; 3],
     margin_fill: [u8; 3],
     window_bar: WindowBarStyle,
+    window_shadow: bool,
 ) -> [[u8; 3]; 256] {
     let bg_lab = rgb_to_lab(bg);
     let fg_lab = rgb_to_lab(fg);
@@ -1627,9 +1810,28 @@ fn generate_256_palette(
         }
     }
 
-    // Reserve slots 248..254 for exact window-bar traffic-light colors and
-    // their 50% background-blend AA midpoints when a window bar is enabled.
-    let gray_steps = if window_bar.enabled() { 16 } else { 22 };
+    // Reserve dedicated slots from index 254 downward for exact margin_fill,
+    // window-bar traffic lights + AA midpoints, and floating shadow ramp + rim.
+    let mut reserved_start = 254usize;
+    palette[254] = margin_fill;
+
+    if window_bar.enabled() {
+        reserved_start -= 6;
+        for (i, &c) in WINDOW_BAR_COLORS.iter().enumerate() {
+            palette[reserved_start + i] = dim_color(c, bg);
+            palette[reserved_start + 3 + i] = c;
+        }
+    }
+
+    if window_shadow {
+        reserved_start -= 6;
+        for (i, &alpha) in [0.08_f32, 0.16, 0.25, 0.35, 0.46].iter().enumerate() {
+            palette[reserved_start + i] = blend_rgb([0, 0, 0], margin_fill, alpha);
+        }
+        palette[reserved_start + 5] = blend_rgb([255, 255, 255], bg, 0.15);
+    }
+
+    let gray_steps = reserved_start.saturating_sub(idx);
     for i in 0..gray_steps {
         let t = (i as f32 + 1.0) / (gray_steps as f32 + 1.0);
         let lab = lerp_lab(t, base8_lab[0], base8_lab[7]);
@@ -1637,14 +1839,6 @@ fn generate_256_palette(
         idx += 1;
     }
 
-    if window_bar.enabled() {
-        for (i, &c) in WINDOW_BAR_COLORS.iter().enumerate() {
-            palette[248 + i] = dim_color(c, bg);
-            palette[251 + i] = c;
-        }
-    }
-
-    palette[254] = margin_fill;
     palette[TRANSPARENT_COLOR_INDEX as usize] = [0, 0, 0];
 
     palette

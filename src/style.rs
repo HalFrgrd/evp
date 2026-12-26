@@ -202,6 +202,8 @@ pub struct FrameStyle {
     pub window_bar: WindowBarStyle,
     pub window_bar_size_px: u32,
     pub border_radius_px: u32,
+    #[serde(default)]
+    pub window_shadow: bool,
 }
 
 impl Default for FrameStyle {
@@ -216,6 +218,7 @@ impl Default for FrameStyle {
             window_bar: WindowBarStyle::None,
             window_bar_size_px: DEFAULT_WINDOW_BAR_SIZE_PX,
             border_radius_px: 0,
+            window_shadow: false,
         }
     }
 }

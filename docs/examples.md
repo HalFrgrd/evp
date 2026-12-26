@@ -4,7 +4,16 @@ This page showcases various `.tape` example scripts and their output animations 
 
 ---
 
-## 1. Window Title Bar & Custom Title/Fonts
+## 1. Floating macOS Window & Drop Shadow
+Demonstrates `Set WindowShadow true`, `Set BorderRadius`, `Set Margin` / `Set MarginFill`, `Set WindowBar Colorful`, static `Set WindowBarTitle` / `Set WindowBarFontFamily` / `Set WindowBarFontSize`, `Set Theme "Catppuccin Mocha"`, and styled ANSI output (`Bold`, `Italic`, `Underline`, `Strikethrough`, `Dim`, `Inverse`).
+
+* **Tape**: [`examples/floating_window.tape`](../examples/floating_window.tape)
+* **Demo**:
+  ![Floating Window Demo](https://github.com/HalFrgrd/evp/releases/download/assets/floating_window.gif)
+
+---
+
+## 2. Window Title Bar & Custom Title/Fonts
 Shows how to configure macOS-like window decoration controls, set a custom static title bar and custom title font family/size directly in the tape script, or update the title dynamically at runtime.
 
 * **Tape**: [`examples/window_title.tape`](../examples/window_title.tape)
@@ -34,7 +43,7 @@ Sleep 2s
 
 ---
 
-## 2. Colors & Themes
+## 3. Colors & Themes
 Demonstrates EVP's support for theme presets and standard ANSI 256 colors.
 
 * **Tape**: [`examples/colors.tape`](../examples/colors.tape)
@@ -43,7 +52,7 @@ Demonstrates EVP's support for theme presets and standard ANSI 256 colors.
 
 ---
 
-## 3. Mouse Support
+## 4. Mouse Support
 Demonstrates full mouse interaction support including clicking, dragging, movement, and wheel scrolling.
 
 * **Tape**: [`examples/mouse.tape`](../examples/mouse.tape)
@@ -52,7 +61,7 @@ Demonstrates full mouse interaction support including clicking, dragging, moveme
 
 ---
 
-## 4. Keyboard Shortcuts
+## 5. Keyboard Shortcuts
 Shows how complex key combinations and modifiers are recorded and replayed.
 
 * **Tape**: [`examples/keys.tape`](../examples/keys.tape)
@@ -61,7 +70,7 @@ Shows how complex key combinations and modifiers are recorded and replayed.
 
 ---
 
-## 5. Custom Shells & TUI Tours
+## 6. Custom Shells & TUI Tours
 Shows how you can boot directly into full screen TUI applications (like `yazi` or `htop`) instead of a traditional shell.
 
 * **Tape**: [`examples/shell-tour.tape`](../examples/shell-tour.tape)
@@ -70,7 +79,7 @@ Shows how you can boot directly into full screen TUI applications (like `yazi` o
 
 ---
 
-## 6. Layout Customization (Padding & Margin)
+## 7. Layout Customization (Padding & Margin)
 Demonstrates setting inner padding and outer margins with custom fill colors.
 
 * **Tape**: [`examples/padding.tape`](../examples/padding.tape) / [`examples/margin.tape`](../examples/margin.tape)
@@ -79,7 +88,7 @@ Demonstrates setting inner padding and outer margins with custom fill colors.
 
 ---
 
-## 7. Embedded Font Customization
+## 8. Embedded Font Customization
 Shows how embedded monospace and Nerd Fonts are loaded and rendered.
 
 * **Tape**: [`examples/embedded-font-demo.tape`](../examples/embedded-font-demo.tape)

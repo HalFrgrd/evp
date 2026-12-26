@@ -94,6 +94,7 @@ target "example" {
       "embedded-font-demo",
       "evp_demo",
       "evp_record_demo",
+      "floating_window",
       "hello",
       "keys",
       "margin",

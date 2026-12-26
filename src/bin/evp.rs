@@ -282,6 +282,7 @@ fn run_script(cli: &Cli, script: &evp::Script, evp_start: Instant) -> Result<()>
             window_bar: script.settings.window_bar,
             window_bar_size_px: script.settings.window_bar_size,
             border_radius_px: script.settings.border_radius,
+            window_shadow: script.settings.window_shadow,
         },
         no_system_fonts: cli.no_system_fonts,
         theme: script.settings.theme.clone(),

@@ -133,29 +133,44 @@ Output demo.gif                     # Target output file (supports .gif, .svg, .
 Output demo.json                    # Multiple outputs are supported. You can use the `--output demo.svg` flag also.
 Output demo.svg                     # Recommended
 Output demo.svgz                    # gzip-compressed svg, less widely supported
-Output demo.stats                   # Reports some stats about the rendering process
+Output demo.stats                   # Reports performance stats about the rendering process
 Require curl                        # Assert that curl is available on system PATH
 Source common.tape                  # Inline another tape file
 
-# --- Window & Font Settings ---
+# --- Shell & Typography Settings ---
 Set Shell bash                      # Configure shell execution path (e.g. bash, zsh, fish)
 Set Shell bash --norc               # evp supports any command as the "shell"
 Set Shell yazi                      # You can boot right into your TUI
 
-Set Theme "Catppuccin Mocha"        # Apply a predefined colour theme (run `evp themes` to discover themes)
-Set Font "JetBrains Mono"           # Monospace font family name
+Set Theme "Catppuccin Mocha"        # Predefined theme preset (`evp themes`) or inline JSON theme object
+Set FontFamily "JetBrains Mono"     # Font family name or path to .ttf/.otf/.woff2 (alias: `Set Font`)
 Set FontSize 20                     # Font size in pixels
 Set LineHeight 1.2                  # Line spacing multiplier
-Set LetterSpacing 0                 # Letter spacing adjustment
+Set LetterSpacing 0                 # Extra pixels added to each character cell width
+
+# --- Window, Layout & Chrome Settings ---
 Set Width 800                       # Terminal window width in pixels
 Set Height 400                      # Terminal window height in pixels
-Set Cols 100                        # Set terminal width in columns (Set Width has precedence)
-Set Rows 30                         # Set terminal height in rows (Set Height has precedence)
-Set Padding 10                      # Inner padding between terminal grid and window frame
-Set Margin 20                       # Outer margin around window frame
+Set Cols 100                        # Set terminal width in columns (`Set Width` takes precedence; alias: `Set Columns`)
+Set Rows 30                         # Set terminal height in rows (`Set Height` takes precedence)
+Set Padding 20                      # Inner padding between terminal grid and window frame
+Set Margin 40                       # Outer margin around window frame
 Set MarginFill "#6B50FF"            # Background colour of outer margin area
-Set Framerate 30                    # Recording framerate in FPS
-Set TypingSpeed 50ms                # Default speed/interval for typed text
+Set BorderRadius 12                 # Corner radius of the terminal window frame in pixels
+Set WindowShadow true               # Floating macOS-style drop shadow + subtle 1px window edge highlight
+Set WindowBar Colorful              # Window controls style: None, Colorful, ColorfulRight, Rings, RingsRight
+Set WindowBarSize 36                # Height of the window bar in pixels
+Set WindowBarTitle "My Terminal"    # Static window bar title (overrides dynamic OSC title updates)
+Set WindowBarFontFamily "JetBrains Mono" # Font family or file path for the window bar title
+Set WindowBarFontSize 15            # Font size in pixels for the window bar title
+
+# --- Timing, Cursor & Wait Defaults ---
+Set Framerate 30                    # Recording framerate in FPS (aliases: `Set FrameRate`, `Set FPS`)
+Set PlaybackSpeed 1.0               # Timeline speed multiplier (>1.0 speeds up, <1.0 slows down)
+Set TypingSpeed 50ms                # Default speed/interval between typed characters
+Set CursorBlink true                # Enable or disable cursor blinking (true/false)
+Set WaitTimeout 15s                 # Default timeout for `Wait` directives
+Set WaitPattern ">$"                # Default regex used by `Wait` when no `/regex/` is given
 
 # --- Child Process Environment ---
 Env PS1 "$ "                        # Set environment variables for the shell process
@@ -164,37 +179,42 @@ Env PS1 "$ "                        # Set environment variables for the shell pr
 Sleep 1s                            # Pause playback for a duration (e.g. 500ms, 1.5s, 2m)
 Hide                                # Hide subsequent commands from recording output
 Show                                # Resume recording commands to output files
-Screenshot frame.png                # Capture the current terminal window frame as a PNG, SVG, JSON, TXT, or ASCII
+Screenshot frame.png                # Capture the current terminal window frame as PNG, SVG, SVGZ, JSON, TXT, or ASCII
 Screenshot frame.svg
+Screenshot frame.svgz
 Screenshot frame.json
 Screenshot frame.txt
 Screenshot frame.ascii
 
 # --- Clipboard Controls ---
-Copy "text to clipboard"            # Copy a string into the system clipboard
-Paste                               # Paste current clipboard contents into terminal
+Copy "text to clipboard"            # Copy a string into the virtual clipboard
+Paste                               # Paste current clipboard contents into terminal (respects bracketed paste)
 
 # --- Keyboard & Input Events ---
 Type "echo 'hello'"                 # Type text at the current default TypingSpeed
 Type@10ms "fast typing"             # Type text at an overridden speed of 10ms
-Enter                               # Press key alias (equivalent to Key "Enter" / Key "Return")
-Backspace 5                         # Repeat a key alias N times (press Backspace 5 times)
-Ctrl+C                              # Press key combination modifier
-Ctrl+Shift+Alt+Left                 # Even complex key codes are possible.
+Enter                               # Named keys: Enter, Tab, Space, Backspace, Delete, Insert, Escape, Up/Down/Left/Right, Home, End, PageUp, PageDown, F1-F12
+Backspace 5                         # Repeat a key N times (press Backspace 5 times)
+Down@50ms 5                         # Repeat a key N times with a per-press delay
+Ctrl+C                              # Press key combination (modifiers: Ctrl, Alt/Option, Shift, Super/Cmd/Command)
+Ctrl+Shift+Alt+Left                 # Extended Kitty keyboard combinations are supported
+F5                                  # Function keys F1 through F12
 Press Down                          # Explicitly hold a key down
 Release Down                        # Explicitly release a held key
 
 # --- Mouse Controls ---
 Click 10 20                         # Left click at column 10, row 20
+RightClick 10 20                    # Right click at column 10, row 20
 Shift+Click 10 20                   # Shift + Left click at column 10, row 20
 Ctrl+RightClick 10 20               # Ctrl + Right click at column 10, row 20
 DoubleClick 10 20                   # Double click at column 10, row 20
 MouseMove@1.2s 0 0 10 15 30 10 40 40     # Move cursor along a smooth Catmull-Rom spline curve passing through (0,0), (10,15), (30,10), and (40,40)
 MouseMove@1.2s@EaseInOutElastic 0 0 10 15 40 40 # Move cursor along a spline curve with EaseInOutElastic easing curve override
 Shift+Ctrl+MouseDrag@EaseInOutQuad 0 0 10 15 40 40 # Left click and drag along a spline curve holding Shift+Ctrl
-Ctrl+MouseScroll 10 20 Up           # Scroll mouse wheel Up at column 10, row 20 holding Ctrl
+Ctrl+MouseScroll 10 20 Up           # Scroll mouse wheel Up or Down at column 10, row 20 holding Ctrl
 
 # --- Wait / Synchronization ---
+Wait                                # Wait using the default `Set WaitPattern` regex
 Wait /regex/                        # Wait for output matching regular expression
 Wait+Screen /regex/                 # Wait scanning full screen instead of only the last line
 Wait+Line /regex/                   # Explicitly wait scanning last line only (default)

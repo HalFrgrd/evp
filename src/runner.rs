@@ -149,6 +149,7 @@ pub fn derive_options(s: &Settings) -> ViewportConfig {
         window_bar: s.window_bar,
         window_bar_size_px: s.window_bar_size,
         border_radius_px: s.border_radius,
+        window_shadow: s.window_shadow,
     };
     let inner_w = canvas_width_px
         .unwrap_or(1200)
@@ -1288,6 +1289,7 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
                 window_bar: script.settings.window_bar,
                 window_bar_size_px: script.settings.window_bar_size,
                 border_radius_px: script.settings.border_radius,
+                window_shadow: script.settings.window_shadow,
             },
             no_system_fonts: false,
             theme: script.settings.theme.clone(),
