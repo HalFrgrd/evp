@@ -132,7 +132,7 @@ enum Commands {
     /// Print the reference tape from README.md commented out, followed by the test script.
     #[command(name = "print-ref-script")]
     PrintRefScript,
-    /// Record an interactive terminal session to a tape and a GIF.
+    /// Record an interactive terminal session to a tape and a GIF, SVG, or JSON output.
     Record {
         /// Override the columns width of the terminal.
         #[arg(long)]
@@ -224,23 +224,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             cli.output.clone()
         };
 
-        let font_size = if rec.font_size_px > 0.0 {
-            rec.font_size_px
-        } else {
-            16.0
-        };
-        let render_opts = evp::RenderOptions {
-            font_path: None,
-            font_size,
-            line_height: 1.0,
-            letter_spacing: rec.letter_spacing,
-            frame_style: rec.frame_style,
-            no_system_fonts: cli.no_system_fonts,
-            theme: evp::Theme::vhs_default(),
-            window_bar_title: None,
-            window_bar_font_family: None,
-            window_bar_font_size: None,
-        };
+        let render_opts = rec.to_render_options(cli.no_system_fonts);
 
         for out_path in &output_paths {
             let backend = backend_for_output(
@@ -678,6 +662,7 @@ mod tests {
             ascent_px: 12,
             letter_spacing: 0.0,
             frame_style: FrameStyle::default(),
+            render_settings: None,
             frames: vec![Frame::Key {
                 t_ms: 0,
                 cursor: None,

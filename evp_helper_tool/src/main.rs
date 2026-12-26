@@ -24,10 +24,14 @@ fn main() -> std::io::Result<()> {
     match mode {
         "key" => run_key_mode(),
         "mouse" => run_mouse_mode(),
+        "mouse-pixels" => run_mouse_pixels_mode(),
         "stress-test-program" | "stress_test_program" => run_stress_test_program(),
         "grid" => run_grid_mode(),
         _ => {
-            eprintln!("Usage: {} [key|mouse|stress-test-program|grid]", args[0]);
+            eprintln!(
+                "Usage: {} [key|mouse|mouse-pixels|stress-test-program|grid]",
+                args[0]
+            );
             std::process::exit(1);
         }
     }
@@ -215,6 +219,47 @@ fn run_mouse_mode() -> std::io::Result<()> {
     )?;
     terminal::disable_raw_mode()?;
     Ok(())
+}
+
+/// Enable DECSET 1003 + 1016 (SGR-Pixels) and query CSI 16t (cell pixel size),
+/// echoing each received CSI response / pixel mouse sequence on its own line
+/// until `'q'` is pressed.
+fn run_mouse_pixels_mode() -> std::io::Result<()> {
+    let mut out = stdout();
+    terminal::enable_raw_mode()?;
+    // Enable any-event mouse tracking (1003) + SGR-Pixels (1016) and query cell pixel size (CSI 16t).
+    out.write_all(b"\x1b[?1003;1016h\x1b[16t")?;
+    out.flush()?;
+
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 256];
+    let mut acc = Vec::new();
+    let mut quit = false;
+
+    while !quit {
+        let n = stdin.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'q' {
+                quit = true;
+                break;
+            }
+            acc.push(b);
+            // Flush complete CSI sequences (`...t`, `...M`, `...m`) as printable lines.
+            if matches!(b, b't' | b'M' | b'm') && acc.starts_with(b"\x1b[") {
+                let body = String::from_utf8_lossy(&acc[2..]);
+                write!(out, "CSI:{body}\r\n")?;
+                out.flush()?;
+                acc.clear();
+            }
+        }
+    }
+
+    out.write_all(b"\x1b[?1016;1003l")?;
+    out.flush()?;
+    terminal::disable_raw_mode()
 }
 
 struct SimpleRng {

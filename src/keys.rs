@@ -97,8 +97,13 @@ pub struct MouseEncodeRequest {
 
 impl<'a> MouseTranslator<'a> {
     pub fn new() -> Result<Self> {
+        let mut encoder = mouse::Encoder::new()?;
+        // Deduplicate repeated motion events inside the same cell for
+        // cell-based protocols (X10, UTF-8, SGR 1006, URXVT). SGR-Pixels
+        // (mode 1016) ignores this setting and reports every pixel step.
+        encoder.set_track_last_cell(true);
         Ok(Self {
-            encoder: mouse::Encoder::new()?,
+            encoder,
             event: mouse::Event::new()?,
             buf: Vec::with_capacity(64),
         })
@@ -285,5 +290,175 @@ fn char_key_info(c: char) -> (Key, char, Option<char>) {
         '`' | '~' => (Key::Backquote, '`', Some('~')),
         ' ' => (Key::Space, ' ', Some(' ')),
         _ => (Key::Unidentified, c, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libghostty_vt::Terminal;
+
+    use super::*;
+
+    fn test_terminal(vt_init: &[u8]) -> Terminal<'static> {
+        let mut term = Terminal::new(80, 24).expect("terminal");
+        term.resize(80, 24, 10, 20).expect("resize");
+        term.vt_write(vt_init);
+        term
+    }
+
+    #[test]
+    fn mouse_translator_emits_subcell_sgr_pixels_when_mode_1016_enabled() {
+        let term = test_terminal(b"\x1b[?1003;1016h");
+        let mut tr = MouseTranslator::new().expect("mouse translator");
+
+        let req = |action, button, col, row, pixel_coords| MouseEncodeRequest {
+            action,
+            button,
+            col,
+            row,
+            pixel_coords,
+            mods: ModSet::NONE,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+
+        // Press at (12, 44) inside cell (1, 2).
+        let press = tr
+            .encode(
+                req(
+                    MouseAction::Press,
+                    Some(MouseButton::Left),
+                    1,
+                    2,
+                    Some((12, 44)),
+                ),
+                &term,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(press, b"\x1b[<0;12;44M");
+
+        // Sub-cell motion within the SAME cell (1, 2) must still emit distinct pixel events.
+        let move1 = tr
+            .encode(
+                req(
+                    MouseAction::Motion,
+                    Some(MouseButton::Left),
+                    1,
+                    2,
+                    Some((15, 48)),
+                ),
+                &term,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(move1, b"\x1b[<32;15;48M");
+
+        let move2 = tr
+            .encode(
+                req(
+                    MouseAction::Motion,
+                    Some(MouseButton::Left),
+                    1,
+                    2,
+                    Some((18, 52)),
+                ),
+                &term,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(move2, b"\x1b[<32;18;52M");
+
+        // Release at (18, 52).
+        let release = tr
+            .encode(
+                req(
+                    MouseAction::Release,
+                    Some(MouseButton::Left),
+                    1,
+                    2,
+                    Some((18, 52)),
+                ),
+                &term,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(release, b"\x1b[<0;18;52m");
+    }
+
+    #[test]
+    fn mouse_translator_deduplicates_same_cell_motion_in_sgr_1006_mode() {
+        let term = test_terminal(b"\x1b[?1003;1006h");
+        let mut tr = MouseTranslator::new().expect("mouse translator");
+
+        let mk_motion = |col, row, px| MouseEncodeRequest {
+            action: MouseAction::Motion,
+            button: None,
+            col,
+            row,
+            pixel_coords: Some(px),
+            mods: ModSet::NONE,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+
+        // First motion inside cell (1, 2) -> 1-based cell (2, 3).
+        let first = tr
+            .encode(mk_motion(1, 2, (11, 42)), &term)
+            .unwrap()
+            .to_vec();
+        assert_eq!(first, b"\x1b[<35;2;3M");
+
+        // Second motion still inside cell (1, 2) -> suppressed by track_last_cell.
+        let same_cell = tr
+            .encode(mk_motion(1, 2, (18, 55)), &term)
+            .unwrap()
+            .to_vec();
+        assert!(
+            same_cell.is_empty(),
+            "expected same-cell motion to be suppressed in SGR 1006 mode, got {:?}",
+            String::from_utf8_lossy(&same_cell)
+        );
+
+        // Moving into cell (2, 2) -> 1-based cell (3, 3) emits immediately.
+        let next_cell = tr
+            .encode(mk_motion(2, 2, (22, 55)), &term)
+            .unwrap()
+            .to_vec();
+        assert_eq!(next_cell, b"\x1b[<35;3;3M");
+    }
+
+    #[test]
+    fn mouse_translator_switches_between_sgr_pixels_and_sgr_cells() {
+        let mut term = test_terminal(b"\x1b[?1003;1006;1016h");
+        let mut tr = MouseTranslator::new().expect("mouse translator");
+
+        let req = MouseEncodeRequest {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            col: 2,
+            row: 3,
+            pixel_coords: Some((25, 70)),
+            mods: ModSet::NONE,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+
+        // Mode 1016 overrides 1006 when set after it.
+        assert_eq!(tr.encode(req, &term).unwrap(), b"\x1b[<0;25;70M");
+
+        // Switching back to mode 1006 emits 1-based cell coordinates.
+        term.vt_write(b"\x1b[?1006h");
+        assert_eq!(tr.encode(req, &term).unwrap(), b"\x1b[<0;3;4M");
+
+        // Disabling 1006 reverts to default X10 encoding (`ESC [ M cb cx cy`).
+        term.vt_write(b"\x1b[?1006l");
+        assert_eq!(tr.encode(req, &term).unwrap(), b"\x1b[M #$");
     }
 }

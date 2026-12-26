@@ -24,6 +24,7 @@ use libghostty_vt::{
     mode::Mode,
     point::{Coordinate, Point},
     render::{CellIterator, RenderState, RowIterator},
+    report::SizeReportSize,
     screen::CellWide,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -43,21 +44,48 @@ use crate::{
     },
 };
 
-/// Shared libghostty-vt effect handler that forwards PTY write-backs and logs
-/// window title changes.
+/// Shared libghostty-vt effect handler that forwards PTY write-backs, answers
+/// XTWINOPS / mode-2048 pixel and cell size queries, and logs window title changes.
 pub(crate) struct TerminalEffectHandler {
     pty: Pty,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
 }
 
 impl TerminalEffectHandler {
-    pub(crate) fn new(pty: Pty) -> Self {
-        Self { pty }
+    pub(crate) fn new(
+        pty: Pty,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Self {
+        Self {
+            pty,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+        }
     }
 }
 
 impl effect::OnPtyWrite for TerminalEffectHandler {
     fn on_pty_write(&mut self, _terminal: &Terminal<'_>, data: &[u8]) {
         self.pty.write(data);
+    }
+}
+
+impl effect::OnSize for TerminalEffectHandler {
+    fn on_size(&mut self, _terminal: &Terminal<'_>) -> Option<SizeReportSize> {
+        Some(SizeReportSize {
+            rows: self.rows,
+            columns: self.cols,
+            cell_width: self.cell_width_px,
+            cell_height: self.cell_height_px,
+        })
     }
 }
 
@@ -84,8 +112,15 @@ pub(crate) fn init_terminal(
     terminal.set_scrollback_max_lines(1000)?;
     terminal.resize(cols, rows, cell_width_px, cell_height_px)?;
     terminal
-        .register_effects(TerminalEffectHandler::new(pty_clone))?
+        .register_effects(TerminalEffectHandler::new(
+            pty_clone,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+        ))?
         .with_on_pty_write()?
+        .with_on_size()?
         .with_on_title_changed()?;
 
     let mut state_tracker = TerminalStateTracker::new();
@@ -295,8 +330,12 @@ pub fn run_with_raw_frame_consumers(
     let mut translator = KeyTranslator::new()?;
     let mut mouse_translator = MouseTranslator::new()?;
 
-    let (mut timeline, mut mouse_segments, timeline_end) =
-        build_timeline(&script.events, &script.settings);
+    let (mut timeline, mut mouse_segments, timeline_end) = build_timeline(
+        &script.events,
+        &script.settings,
+        opts.cell_width_px,
+        opts.cell_height_px,
+    );
 
     let fps = script.settings.framerate.max(1);
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
@@ -656,6 +695,8 @@ pub(crate) struct Scheduled {
 pub(crate) fn build_timeline(
     events: &[Event],
     settings: &Settings,
+    cell_width_px: u32,
+    cell_height_px: u32,
 ) -> (Vec<Scheduled>, Vec<MouseSegment>, Duration) {
     let mut out = Vec::new();
     let mut mouse_segments = Vec::new();
@@ -814,6 +855,8 @@ pub(crate) fn build_timeline(
                     *easing,
                     true,
                     settings,
+                    cell_width_px,
+                    cell_height_px,
                     &scale,
                 );
             }
@@ -833,6 +876,8 @@ pub(crate) fn build_timeline(
                     *easing,
                     false,
                     settings,
+                    cell_width_px,
+                    cell_height_px,
                     &scale,
                 );
             }
@@ -907,6 +952,8 @@ fn schedule_mouse_path(
     easing: Option<StandardEasing>,
     is_drag: bool,
     settings: &Settings,
+    cell_width_px: u32,
+    cell_height_px: u32,
     scale: &impl Fn(Duration) -> Duration,
 ) {
     let spline = generate_spline_points_f32(coords);
@@ -980,9 +1027,20 @@ fn schedule_mouse_path(
         samples.push((at, pos));
     }
 
+    let cw = cell_width_px.max(1) as f32;
+    let ch = cell_height_px.max(1) as f32;
+    // Map fractional cell coordinates `(fx, fy)` to pixel coordinates such that
+    // integer `(col, row)` maps to the cell center and `px / cell_w == fx.round()`.
+    let cell_to_px = |fx: f32, fy: f32| -> (u16, u16) {
+        let px = (fx * cw + cw * 0.5).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
+        let py = (fy * ch + ch * 0.5).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
+        (px, py)
+    };
+
     let (x0, y0) = samples[0].1;
     let col0 = x0.round() as u16;
     let row0 = y0.round() as u16;
+    let px0 = cell_to_px(x0, y0);
     let button = if is_drag {
         Some(MouseButton::Left)
     } else {
@@ -1000,7 +1058,7 @@ fn schedule_mouse_path(
             button,
             col: col0,
             row: row0,
-            pixel_coords: None,
+            pixel_coords: Some(px0),
             mods,
         },
     });
@@ -1022,11 +1080,16 @@ fn schedule_mouse_path(
         });
     }
 
-    let mut last_scheduled_cell = (col0, row0);
+    // Emit sub-cell pixel motion steps whenever the pixel position changes.
+    // `MouseTranslator` enables `track_last_cell(true)`, so cell-based mouse
+    // modes (SGR 1006, X10, etc.) automatically suppress duplicate same-cell
+    // motions while SGR-Pixels (mode 1016) receives smooth pixel trajectories.
+    let mut last_scheduled_px = px0;
     for &(at, (x, y)) in samples.iter().skip(1) {
-        let col = x.round() as u16;
-        let row = y.round() as u16;
-        if (col, row) != last_scheduled_cell {
+        let px = cell_to_px(x, y);
+        if px != last_scheduled_px {
+            let col = x.round() as u16;
+            let row = y.round() as u16;
             out.push(Scheduled {
                 at,
                 event: Event::MouseInput {
@@ -1034,11 +1097,11 @@ fn schedule_mouse_path(
                     button,
                     col,
                     row,
-                    pixel_coords: None,
+                    pixel_coords: Some(px),
                     mods,
                 },
             });
-            last_scheduled_cell = (col, row);
+            last_scheduled_px = px;
         }
     }
 
@@ -1061,7 +1124,7 @@ fn schedule_mouse_path(
                 button: Some(MouseButton::Left),
                 col: x_last.round() as u16,
                 row: y_last.round() as u16,
-                pixel_coords: None,
+                pixel_coords: Some(cell_to_px(x_last, y_last)),
                 mods,
             },
         });
@@ -1344,6 +1407,9 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
             ascent_px: cfg.ascent_px,
             letter_spacing: cfg.letter_spacing,
             frame_style: cfg.frame_style,
+            render_settings: Some(crate::recording::RecordingRenderSettings::from_settings(
+                &script.settings,
+            )),
             frames: vec![crate::recording::Frame::Key {
                 t_ms: 0,
                 cursor: frame.cursor,
@@ -1964,7 +2030,7 @@ mod tests {
             },
         ];
 
-        let (timeline, _, end) = build_timeline(&events, &Settings::default());
+        let (timeline, _, end) = build_timeline(&events, &Settings::default(), 10, 20);
         assert_eq!(timeline.len(), 3);
         assert_eq!(timeline[0].at, Duration::from_millis(0));
         assert_eq!(timeline[1].at, Duration::from_millis(40));
@@ -1988,7 +2054,7 @@ mod tests {
                 delay: Duration::from_millis(120),
                 easing: Some(easing),
             }];
-            let (timeline, segments, _) = build_timeline(&events, &Settings::default());
+            let (timeline, segments, _) = build_timeline(&events, &Settings::default(), 10, 20);
             assert!(!timeline.is_empty());
             for pair in timeline.windows(2) {
                 assert!(pair[0].at <= pair[1].at);
@@ -1997,5 +2063,89 @@ mod tests {
                 assert!(seg.start_time <= seg.end_time);
             }
         }
+    }
+
+    #[test]
+    fn mouse_path_emits_subcell_pixel_coords_aligned_with_cells() {
+        let events = vec![Event::MouseMove {
+            coords: vec![(1, 2), (3, 2)],
+            mods: ModSet::NONE,
+            delay: Duration::from_millis(100),
+            easing: Some(StandardEasing::Linear),
+        }];
+        let cell_w = 14u32;
+        let cell_h = 30u32;
+        let (timeline, _, _) = build_timeline(&events, &Settings::default(), cell_w, cell_h);
+
+        let pixel_points: Vec<(u16, u16, u16, u16)> = timeline
+            .iter()
+            .filter_map(|s| match s.event {
+                Event::MouseInput {
+                    col,
+                    row,
+                    pixel_coords: Some((px, py)),
+                    ..
+                } => Some((col, row, px, py)),
+                _ => None,
+            })
+            .collect();
+
+        // Moving across 2 cells emits more than 3 points (sub-cell granularity).
+        assert!(
+            pixel_points.len() > 3,
+            "expected sub-cell pixel events, got only {}",
+            pixel_points.len()
+        );
+        // Start & end land on exact cell centers.
+        assert_eq!(pixel_points.first().unwrap().2, cell_w as u16 + 7);
+        assert_eq!(pixel_points.last().unwrap().2, 3 * cell_w as u16 + 7);
+        // Every emitted pixel coordinate maps back to its declared cell.
+        for &(col, row, px, py) in &pixel_points {
+            assert_eq!(px / cell_w as u16, col);
+            assert_eq!(py / cell_h as u16, row);
+        }
+    }
+
+    #[test]
+    fn terminal_answers_xtwinops_pixel_size_queries() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        terminal.resize(80, 24, 14, 30).expect("resize");
+
+        let replies = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct CaptureHandler {
+            replies: Arc<Mutex<Vec<u8>>>,
+        }
+        impl libghostty_vt::effect::OnPtyWrite for CaptureHandler {
+            fn on_pty_write(&mut self, _t: &Terminal<'_>, data: &[u8]) {
+                self.replies.lock().unwrap().extend_from_slice(data);
+            }
+        }
+        impl libghostty_vt::effect::OnSize for CaptureHandler {
+            fn on_size(
+                &mut self,
+                _t: &Terminal<'_>,
+            ) -> Option<libghostty_vt::report::SizeReportSize> {
+                Some(libghostty_vt::report::SizeReportSize {
+                    rows: 24,
+                    columns: 80,
+                    cell_width: 14,
+                    cell_height: 30,
+                })
+            }
+        }
+        terminal
+            .register_effects(CaptureHandler {
+                replies: replies.clone(),
+            })
+            .expect("register effects")
+            .with_on_pty_write()
+            .expect("on_pty_write")
+            .with_on_size()
+            .expect("on_size");
+
+        // Query cell size (CSI 16 t) and text area pixel size (CSI 14 t).
+        terminal.vt_write(b"\x1b[16t\x1b[14t");
+        let out = String::from_utf8(replies.lock().unwrap().clone()).unwrap();
+        assert_eq!(out, "\x1b[6;30;14t\x1b[4;720;1120t");
     }
 }

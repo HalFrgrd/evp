@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use crate::recording::{RawFrame, Recording, RecordingBuilder, RecordingConfig};
+use crate::recording::{
+    RawFrame, Recording, RecordingBuilder, RecordingConfig, RecordingRenderSettings,
+};
 use crate::render_common::{RAW_FRAME_CONSUMER_CHANNEL_CAPACITY, ViewportConfig};
 
 pub struct JsonStreamHandle {
@@ -26,13 +28,14 @@ impl JsonStreamHandle {
 pub fn spawn_json_stream(
     cfg: ViewportConfig,
     keyframe_interval: u32,
+    render_settings: Option<RecordingRenderSettings>,
     output: PathBuf,
 ) -> Result<JsonStreamHandle> {
     let (tx, rx): (Sender<RawFrame>, Receiver<RawFrame>) =
         bounded(RAW_FRAME_CONSUMER_CHANNEL_CAPACITY);
     let join = thread::Builder::new()
         .name("evp-json-stream".into())
-        .spawn(move || run_json_stream_worker(rx, cfg, keyframe_interval, output))
+        .spawn(move || run_json_stream_worker(rx, cfg, keyframe_interval, render_settings, output))
         .expect("failed to spawn json stream worker");
     Ok(JsonStreamHandle { tx, join })
 }
@@ -53,11 +56,13 @@ fn run_json_stream_worker(
     rx: Receiver<RawFrame>,
     cfg: ViewportConfig,
     keyframe_interval: u32,
+    render_settings: Option<RecordingRenderSettings>,
     output: PathBuf,
 ) -> Result<()> {
     let mut builder = RecordingBuilder::new(RecordingConfig {
         viewport: cfg,
         keyframe_interval,
+        render_settings,
     });
 
     while let Ok(frame) = rx.recv() {

@@ -26,8 +26,6 @@ fn temp_gif_path(tag: &str) -> PathBuf {
 }
 
 struct DecodedGifFrame {
-    left: u16,
-    top: u16,
     width: u16,
     height: u16,
     delay: u16,
@@ -73,8 +71,6 @@ fn decode_gif_composited(path: &PathBuf) -> (u16, u16, Vec<DecodedGifFrame>) {
         }
 
         out.push(DecodedGifFrame {
-            left: frame.left,
-            top: frame.top,
             width: frame.width,
             height: frame.height,
             delay: frame.delay,
@@ -98,8 +94,7 @@ fn write_str(
     fg: [u8; 3],
     bg: [u8; 3],
 ) {
-    let mut c = col as usize;
-    for ch in text.chars() {
+    for (c, ch) in (col as usize..).zip(text.chars()) {
         let idx = row as usize * cols as usize + c;
         if idx < cells.len() {
             cells[idx] = CellSnap {
@@ -109,7 +104,6 @@ fn write_str(
                 flags: 0,
             };
         }
-        c += 1;
     }
 }
 
@@ -126,6 +120,7 @@ fn base_recording(cols: u16, rows: u16, frame_style: FrameStyle, frames: Vec<Fra
         ascent_px: ascent,
         letter_spacing: 1.0,
         frame_style,
+        render_settings: None,
         frames,
     }
 }
@@ -329,8 +324,10 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
     assert_eq!(frames.len(), 4);
     let diff_f1 = frames[0]
         .composited_rgb
-        .chunks_exact(3)
-        .zip(frames[1].composited_rgb.chunks_exact(3))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(frames[1].composited_rgb.as_chunks::<3>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
     assert!(
@@ -341,8 +338,10 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
     // everywhere else (all cells, margins, shadows, rounded corners) must match frame 0 exactly.
     let trailing_diffs = frames[0]
         .composited_rgb
-        .chunks_exact(3)
-        .zip(frames[3].composited_rgb.chunks_exact(3))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(frames[3].composited_rgb.as_chunks::<3>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
     // Window bar repaint clears the 1px glass rim along the top bar; ensure no ripple/pointer
@@ -439,8 +438,10 @@ fn gif_wide_char_overwrite_and_clear_leaves_no_slivers() {
     let first_px = &frames[1].composited_rgb[0..3];
     let non_bg = frames[1]
         .composited_rgb
-        .chunks_exact(3)
-        .filter(|px| *px != first_px)
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|px| px.as_slice() != first_px)
         .count();
     assert_eq!(
         non_bg, 0,
@@ -567,7 +568,7 @@ fn gif_local_palette_remapping_is_bit_exact() {
     let lct = lct.expect("1000px frame with 7 slots should build a compact local palette");
     assert_eq!(lct.len(), 8 * 3, "7 slots should pack into an 8-entry LCT");
 
-    for (orig, rem) in original.into_iter().zip(remapped.into_iter()) {
+    for (orig, rem) in original.into_iter().zip(remapped) {
         if orig == TRANSPARENT_COLOR_INDEX {
             assert_eq!(Some(rem), trans_idx);
         } else {

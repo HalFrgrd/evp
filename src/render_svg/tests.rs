@@ -40,6 +40,7 @@ fn synth_recording() -> Recording {
             padding_px: 4,
             ..FrameStyle::default()
         },
+        render_settings: None,
         frames: vec![Frame::Key {
             t_ms: 0,
             cursor: Some((2, 0)),
@@ -1066,6 +1067,7 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
             window_shadow: true,
             ..FrameStyle::default()
         },
+        render_settings: None,
         frames: vec![
             Frame::Key {
                 t_ms: 0,
@@ -1103,9 +1105,11 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
         ],
     };
 
-    let mut opts = SvgOptions::default();
-    opts.embed_fonts = false;
-    opts.window_bar_title = Some("Static Title".to_string());
+    let opts = SvgOptions {
+        embed_fonts: false,
+        window_bar_title: Some("Static Title".to_string()),
+        ..SvgOptions::default()
+    };
 
     let svg = render_svg_to_string(&rec, &opts).unwrap();
 
@@ -1192,8 +1196,10 @@ fn svg_duplicate_trailing_frames_preserve_exact_duration() {
         rec.frames.push(f);
     }
 
-    let mut opts = SvgOptions::default();
-    opts.embed_fonts = false;
+    let opts = SvgOptions {
+        embed_fonts: false,
+        ..SvgOptions::default()
+    };
     let svg = render_svg_to_string(&rec, &opts).unwrap();
     // 500ms + frame_ms (1000 / 10 = 100ms) = 600ms = 0.6s.
     assert!(

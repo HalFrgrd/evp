@@ -6,13 +6,14 @@ use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::{
-    recording::{RawFrame, Recording, RecordingBuilder, RecordingConfig},
+    recording::{RawFrame, Recording, RecordingBuilder, RecordingConfig, RecordingRenderSettings},
     render_common::{RAW_FRAME_CONSUMER_CHANNEL_CAPACITY, ViewportConfig},
 };
 
 pub struct FullRecordingConfig {
     pub viewport: ViewportConfig,
     pub keyframe_interval: u32,
+    pub render_settings: Option<RecordingRenderSettings>,
 }
 
 pub struct FullRecording {
@@ -44,6 +45,7 @@ fn run_full_recording_worker(
     let mut builder = RecordingBuilder::new(RecordingConfig {
         viewport: cfg.viewport,
         keyframe_interval: cfg.keyframe_interval,
+        render_settings: cfg.render_settings,
     });
 
     while let Ok(frame) = rx.recv() {

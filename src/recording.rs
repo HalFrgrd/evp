@@ -9,7 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FrameStyle, render_common::ViewportConfig};
+use crate::{
+    FrameStyle, Theme,
+    render_common::{RenderOptions, ViewportConfig},
+};
 
 /// A single colored cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +183,50 @@ impl Frame {
     }
 }
 
+/// Optional render-time presentation settings saved alongside a [`Recording`]
+/// so re-rendering a `.json` artifact reproduces the original `.tape` visuals
+/// (theme, font family, line height, and window bar styling) while remaining
+/// backwards-compatible with older `.json` recordings that omit this block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecordingRenderSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<Theme>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bar_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bar_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bar_font_size: Option<f32>,
+}
+
+impl RecordingRenderSettings {
+    pub fn from_render_options(opts: &RenderOptions) -> Self {
+        Self {
+            theme: Some(opts.theme.clone()),
+            font_family: opts.font_path.clone(),
+            line_height: Some(opts.line_height),
+            window_bar_title: opts.window_bar_title.clone(),
+            window_bar_font_family: opts.window_bar_font_family.clone(),
+            window_bar_font_size: opts.window_bar_font_size,
+        }
+    }
+
+    pub fn from_settings(settings: &crate::script::Settings) -> Self {
+        Self {
+            theme: Some(settings.theme.clone()),
+            font_family: settings.font_family.clone(),
+            line_height: Some(settings.line_height),
+            window_bar_title: settings.window_bar_title.clone(),
+            window_bar_font_family: settings.window_bar_font_family.clone(),
+            window_bar_font_size: settings.window_bar_font_size,
+        }
+    }
+}
+
 /// The full recording artifact (de)serialisable to JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recording {
@@ -204,15 +251,19 @@ pub struct Recording {
     #[serde(default)]
     pub letter_spacing: f32,
     pub frame_style: FrameStyle,
+    /// Optional render-time presentation metadata for lossless `.json` re-rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_settings: Option<RecordingRenderSettings>,
     pub frames: Vec<Frame>,
 }
 
 /// Configuration constants used while folding dense [`RawFrame`]s into a
 /// diff-compressed [`Recording`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RecordingConfig {
     pub viewport: ViewportConfig,
     pub keyframe_interval: u32,
+    pub render_settings: Option<RecordingRenderSettings>,
 }
 
 /// Incrementally folds dense [`RawFrame`]s into a diff-compressed
@@ -297,12 +348,38 @@ impl RecordingBuilder {
             ascent_px: self.cfg.viewport.ascent_px,
             letter_spacing: self.cfg.viewport.letter_spacing,
             frame_style: self.cfg.viewport.frame_style,
+            render_settings: self.cfg.render_settings,
             frames: self.frames,
         }
     }
 }
 
 impl Recording {
+    /// Hydrate [`RenderOptions`] from this recording's persisted geometry and
+    /// optional [`RecordingRenderSettings`], falling back cleanly to VHS
+    /// defaults for older `.json` files that predate `render_settings`.
+    pub fn to_render_options(&self, no_system_fonts: bool) -> RenderOptions {
+        let font_size = if self.font_size_px > 0.0 {
+            self.font_size_px
+        } else {
+            16.0
+        };
+        let rs = self.render_settings.as_ref();
+        RenderOptions {
+            font_path: rs.and_then(|s| s.font_family.clone()),
+            font_size,
+            line_height: rs.and_then(|s| s.line_height).unwrap_or(1.0),
+            letter_spacing: self.letter_spacing,
+            frame_style: self.frame_style,
+            no_system_fonts,
+            theme: rs
+                .and_then(|s| s.theme.clone())
+                .unwrap_or_else(Theme::vhs_default),
+            window_bar_title: rs.and_then(|s| s.window_bar_title.clone()),
+            window_bar_font_family: rs.and_then(|s| s.window_bar_font_family.clone()),
+            window_bar_font_size: rs.and_then(|s| s.window_bar_font_size),
+        }
+    }
     /// Reconstruct a dense [`RawFrame`] for `index` by replaying diffs from
     /// the most recent keyframe at or before it. Used by the renderer.
     pub fn reconstruct(&self, index: usize) -> Option<RawFrame> {

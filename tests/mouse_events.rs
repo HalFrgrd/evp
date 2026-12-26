@@ -123,3 +123,69 @@ Sleep 200ms
         "expected SVG to contain the cursor vector path"
     );
 }
+
+#[test]
+fn test_sgr_pixels_mouse_events_and_cell_size_query() {
+    let helper_bin = common::get_helper_bin_path();
+    let tape = format!(
+        r#"
+Output out.gif
+Set Width 800
+Set Height 600
+Set FontSize 20
+Set Framerate 30
+Set Shell {helper_bin} mouse-pixels
+Sleep 200ms
+Click 4 3
+Sleep 100ms
+MouseMove 1 2 3 2
+Sleep 150ms
+Press q
+Sleep 150ms
+"#
+    );
+
+    let rec = record(&tape);
+    let haystack = common::full_haystack(&rec);
+
+    let cw = rec.cell_width_px;
+    let ch = rec.cell_height_px;
+    // 1. Verify XTWINOPS CSI 16t cell pixel size response arrived via OnSize.
+    let expected_cell_reply = format!("CSI:6;{ch};{cw}t");
+    assert!(
+        haystack.contains(&expected_cell_reply),
+        "expected CSI 16t cell size reply `{expected_cell_reply}` in output:\n{haystack}"
+    );
+
+    // 2. Verify Click 4 3 delivered exact SGR-Pixels press & release at cell center.
+    let click_px_x = (4.0 * cw as f32 + cw as f32 / 2.0).round() as u32;
+    let click_px_y = (3.0 * ch as f32 + ch as f32 / 2.0).round() as u32;
+    let expected_press = format!("CSI:<0;{click_px_x};{click_px_y}M");
+    let expected_release = format!("CSI:<0;{click_px_x};{click_px_y}m");
+    assert!(
+        haystack.contains(&expected_press),
+        "expected SGR-Pixels press `{expected_press}` in output:\n{haystack}"
+    );
+    assert!(
+        haystack.contains(&expected_release),
+        "expected SGR-Pixels release `{expected_release}` in output:\n{haystack}"
+    );
+
+    // 3. Verify MouseMove 1 2 3 2 delivered multiple distinct sub-cell pixel coordinates
+    //    within the moved range (more than just the 3 cell centers!).
+    let mut distinct_motion_x = std::collections::BTreeSet::new();
+    for line in haystack.lines() {
+        if let Some(rest) = line.trim().strip_prefix("CSI:<35;")
+            && let Some(body) = rest.strip_suffix('M')
+            && let Some((x_str, _y_str)) = body.split_once(';')
+            && let Ok(px_x) = x_str.parse::<u32>()
+        {
+            distinct_motion_x.insert(px_x);
+        }
+    }
+    assert!(
+        distinct_motion_x.len() > 3,
+        "expected >3 distinct sub-cell pixel X positions along MouseMove 1 2 3 2, got {:?}\nhaystack:\n{haystack}",
+        distinct_motion_x
+    );
+}

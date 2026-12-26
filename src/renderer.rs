@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 
 use crate::{
-    RawFrame, Recording, RenderOptions, SvgOptions,
+    RawFrame, Recording, RecordingRenderSettings, RenderOptions, SvgOptions,
     render_gif::{self, GifStreamHandle},
     render_json::{self, JsonStreamHandle},
     render_svg::{self, SvgStreamHandle},
@@ -16,7 +16,7 @@ pub use crate::render_common::ViewportConfig;
 pub enum RendererBackend {
     Gif(RenderOptions),
     Svg(SvgOptions),
-    Json,
+    Json(Option<RecordingRenderSettings>),
 }
 
 impl RendererBackend {
@@ -39,7 +39,9 @@ impl RendererBackend {
                 ..Default::default()
             }))
         } else if ext.eq_ignore_ascii_case("json") {
-            Ok(RendererBackend::Json)
+            Ok(RendererBackend::Json(Some(
+                RecordingRenderSettings::from_render_options(render_opts),
+            )))
         } else if ext.eq_ignore_ascii_case("gif") {
             let mut r_opts = render_opts.clone();
             r_opts.no_system_fonts = no_system_fonts;
@@ -104,8 +106,8 @@ pub fn spawn_renderer(
                 join: RendererJoin::Svg(h),
             })
         }
-        RendererBackend::Json => {
-            let h = render_json::spawn_json_stream(cfg, cfg.framerate * 5, output)
+        RendererBackend::Json(render_settings) => {
+            let h = render_json::spawn_json_stream(cfg, cfg.framerate * 5, render_settings, output)
                 .context("spawning json renderer")?;
             Ok(RendererHandle {
                 tx: h.tx.clone(),
@@ -117,7 +119,7 @@ pub fn spawn_renderer(
 
 pub fn render_recording(rec: &Recording, backend: RendererBackend, output: PathBuf) -> Result<()> {
     let non_json_backend = match backend {
-        RendererBackend::Json => return render_json::render_json(rec, &output),
+        RendererBackend::Json(_) => return render_json::render_json(rec, &output),
         backend => backend,
     };
     let renderer = spawn_renderer(

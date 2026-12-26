@@ -816,3 +816,130 @@ Sleep 1s
         "SVG rendering should contain 'My Test Title'"
     );
 }
+
+#[test]
+fn legacy_json_without_render_settings_deserializes_with_defaults() {
+    let legacy_json = r#"{
+        "cols": 2,
+        "rows": 1,
+        "framerate": 30,
+        "cell_width_px": 10,
+        "cell_height_px": 20,
+        "font_size_px": 18.0,
+        "char_height_px": 20,
+        "ascent_px": 16,
+        "letter_spacing": 1.0,
+        "frame_style": {
+            "padding_px": 20,
+            "margin_px": 0,
+            "margin_fill": [0, 0, 0],
+            "window_bar": "None",
+            "window_bar_size_px": 30,
+            "border_radius_px": 0
+        },
+        "frames": [
+            {
+                "kind": "key",
+                "t_ms": 0,
+                "cursor": null,
+                "default_fg": [221, 221, 221],
+                "default_bg": [23, 23, 23],
+                "cells": [
+                    { "text": "A", "fg": [221, 221, 221], "bg": [23, 23, 23], "flags": 0 },
+                    { "text": "B", "fg": [221, 221, 221], "bg": [23, 23, 23], "flags": 0 }
+                ]
+            }
+        ]
+    }"#;
+
+    let parsed = evp::recording_from_json(legacy_json.as_bytes()).expect("parse legacy json");
+    assert_eq!(parsed.render_settings, None);
+    let opts = parsed.to_render_options(false);
+    assert_eq!(opts.theme, evp::Theme::vhs_default());
+    assert_eq!(opts.font_path, None);
+    assert_eq!(opts.font_size, 18.0);
+    assert_eq!(opts.line_height, 1.0);
+    assert_eq!(opts.window_bar_title, None);
+    assert_eq!(opts.window_bar_font_family, None);
+    assert_eq!(opts.window_bar_font_size, None);
+}
+
+#[test]
+fn json_recording_preserves_render_settings_for_lossless_rerendering() {
+    let tape = r#"
+Output out.json
+Set Width 640
+Set Height 320
+Set FontSize 18
+Set FontFamily "JetBrains Mono"
+Set LineHeight 1.25
+Set Theme "Catppuccin Mocha"
+Set WindowBar Colorful
+Set WindowBarTitle "Lossless JSON Title"
+Set WindowBarFontFamily "JetBrains Mono"
+Set WindowBarFontSize 14
+Set Margin 24
+Set WindowShadow true
+Set Framerate 20
+Set Shell env -i bash --noprofile --norc
+Sleep 150ms
+Type "echo hi"
+Enter
+Sleep 150ms
+"#;
+
+    let script = evp::parse_script(tape).expect("parse tape");
+    let json_path = temp_json_path("evp-lossless-json");
+    evp::run_and_render_json(&script, json_path.clone()).expect("run_and_render_json");
+
+    let bytes = std::fs::read(&json_path).expect("read json");
+    let parsed = evp::recording_from_json(&bytes).expect("parse json");
+    std::fs::remove_file(&json_path).ok();
+
+    let rs = parsed
+        .render_settings
+        .as_ref()
+        .expect("render_settings should be persisted in JSON recording");
+    assert_eq!(
+        rs.theme.as_ref().and_then(|t| t.name.as_deref()),
+        Some("Catppuccin Mocha")
+    );
+    assert_eq!(rs.font_family.as_deref(), Some("JetBrains Mono"));
+    assert_eq!(rs.line_height, Some(1.25));
+    assert_eq!(rs.window_bar_title.as_deref(), Some("Lossless JSON Title"));
+    assert_eq!(rs.window_bar_font_family.as_deref(), Some("JetBrains Mono"));
+    assert_eq!(rs.window_bar_font_size, Some(14.0));
+    assert!(parsed.frame_style.window_shadow);
+
+    // Re-hydrate RenderOptions and verify SVG & GIF re-rendering preserves all visual settings.
+    let render_opts = parsed.to_render_options(false);
+    assert_eq!(
+        render_opts.theme,
+        evp::Theme::from_spec("Catppuccin Mocha").unwrap()
+    );
+    assert_eq!(
+        render_opts.window_bar_title.as_deref(),
+        Some("Lossless JSON Title")
+    );
+    assert_eq!(render_opts.line_height, 1.25);
+
+    let svg_path = json_path.with_extension("svg");
+    let gif_path = json_path.with_extension("gif");
+    let svg_backend =
+        evp::renderer::RendererBackend::for_path(&svg_path, &render_opts, false, false)
+            .expect("svg backend");
+    evp::renderer::render_recording(&parsed, svg_backend, svg_path.clone()).expect("render svg");
+    let svg = std::fs::read_to_string(&svg_path).expect("read svg");
+    assert!(svg.contains("Lossless JSON Title"));
+    assert!(svg.contains("feDropShadow"));
+    assert!(svg.contains("#1e1e2e"));
+
+    let gif_backend =
+        evp::renderer::RendererBackend::for_path(&gif_path, &render_opts, false, false)
+            .expect("gif backend");
+    evp::renderer::render_recording(&parsed, gif_backend, gif_path.clone()).expect("render gif");
+    assert!(std::fs::metadata(&gif_path).unwrap().len() > 200);
+
+    std::fs::remove_file(&svg_path).ok();
+    std::fs::remove_file(&gif_path).ok();
+}

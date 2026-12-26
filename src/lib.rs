@@ -49,7 +49,7 @@ use tracing::info;
 
 pub use full_recording::{FullRecording, FullRecordingConfig};
 pub use record::record;
-pub use recording::{CellChange, CellSnap, Frame, RawFrame, Recording};
+pub use recording::{CellChange, CellSnap, Frame, RawFrame, Recording, RecordingRenderSettings};
 pub use render_common::{RenderOptions, ViewportConfig};
 pub use render_svg::SvgOptions;
 pub use runner::{RunOutput, RunStats};
@@ -90,6 +90,7 @@ pub fn run_and_return_recording(script: &Script) -> Result<RunOutput> {
     let full_recording = full_recording::spawn_full_recording(FullRecordingConfig {
         viewport,
         keyframe_interval: viewport.framerate * 5,
+        render_settings: Some(RecordingRenderSettings::from_settings(&script.settings)),
     });
     let stats = runner::run_with_raw_frame_consumer(script, Some(full_recording.tx.clone()))
         .context("running script with full recording consumer")?;
@@ -169,14 +170,26 @@ pub fn run_and_render(
 
 /// Run a parsed script while streaming JSON recording output in parallel.
 pub fn run_and_render_json(script: &Script, output: PathBuf) -> Result<RunStats> {
-    run_and_render(script, vec![(renderer::RendererBackend::Json, output)])
-        .context("running script with json stream")
+    run_and_render(
+        script,
+        vec![(
+            renderer::RendererBackend::Json(Some(RecordingRenderSettings::from_settings(
+                &script.settings,
+            ))),
+            output,
+        )],
+    )
+    .context("running script with json stream")
 }
 
 /// Render a [`Recording`] as intermediate JSON written to `output`.
 pub fn render_json(rec: &Recording, output: &Path) -> Result<()> {
-    renderer::render_recording(rec, renderer::RendererBackend::Json, output.to_path_buf())
-        .context("rendering json")
+    renderer::render_recording(
+        rec,
+        renderer::RendererBackend::Json(rec.render_settings.clone()),
+        output.to_path_buf(),
+    )
+    .context("rendering json")
 }
 
 /// Render a [`Recording`] as an animated GIF written to `output`.

@@ -175,6 +175,31 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputStatus {
+    /// Streaming output whose on-disk file size grows live during capture (`.gif`).
+    LiveBytes(u64),
+    /// Output format that buffers frames in memory until stop (`.svg`, `.svgz`, `.json`).
+    Buffered { frames: u64 },
+}
+
+impl OutputStatus {
+    fn is_buffered_path(path: &std::path::Path) -> bool {
+        !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+    }
+
+    fn format_label(self) -> String {
+        match self {
+            Self::LiveBytes(bytes) => format_size(bytes),
+            Self::Buffered { frames: 0 } => "buffered".to_string(),
+            Self::Buffered { frames } => format!("buffered, {frames}f"),
+        }
+    }
+}
+
 struct HeaderLayoutResult {
     height: u16,
     click_cells: Vec<(u16, u16)>,
@@ -187,7 +212,7 @@ fn layout_header(
     show_dot: bool,
     is_hovered: bool,
     out_filename: &str,
-    out_size: u64,
+    out_status: OutputStatus,
 ) -> HeaderLayoutResult {
     let mut click_cells = Vec::new();
     let mut x = area.x;
@@ -210,9 +235,9 @@ fn layout_header(
 
     let dot_text = if show_dot { "●" } else { " " };
     let seconds_str = format!("{}s", elapsed.as_secs());
-    let size_str = format_size(out_size);
+    let status_str = out_status.format_label();
     let prefix_text = format!(
-        " EVP recording active ({seconds_str}) [{out_filename}: {size_str}]. To stop recording, exit the program or "
+        " evp recording active ({seconds_str}) [{out_filename}: {status_str}]. To stop recording, exit the program or "
     );
     let click_text = "click here";
     let suffix_text = ".";
@@ -259,7 +284,7 @@ fn draw_terminal_state(
     elapsed: Duration,
     host_mouse_pos: Option<(u16, u16)>,
     out_filename: &str,
-    out_size: u64,
+    out_status: OutputStatus,
 ) -> Result<(u16, Vec<(u16, u16)>)> {
     let mut click_cells = Vec::new();
     let mut header_height = 1u16;
@@ -275,7 +300,7 @@ fn draw_terminal_state(
                 show_dot,
                 false,
                 out_filename,
-                out_size,
+                out_status,
             );
             dry_run.click_cells.contains(&(m_col, m_row))
         } else {
@@ -289,7 +314,7 @@ fn draw_terminal_state(
             show_dot,
             is_hovered,
             out_filename,
-            out_size,
+            out_status,
         );
         header_height = dry_run.height;
 
@@ -322,7 +347,7 @@ fn draw_terminal_state(
             show_dot,
             is_hovered,
             out_filename,
-            out_size,
+            out_status,
         );
         click_cells = layout_res.click_cells;
 
@@ -574,6 +599,7 @@ impl Drop for TerminalCapabilityGuard {
                 DecPrivateModeCode::MouseTracking,
                 DecPrivateModeCode::ButtonEventMouse,
                 DecPrivateModeCode::AnyEventMouse,
+                DecPrivateModeCode::SGRPixelsMouse,
                 DecPrivateModeCode::SGRMouse,
                 DecPrivateModeCode::ClearAndEnableAlternateScreen,
             ] {
@@ -603,6 +629,222 @@ impl Drop for TerminalCapabilityGuard {
     }
 }
 
+/// Host terminal cell dimensions in pixels used to translate DEC 1016
+/// SGR-Pixels coordinates into host cells and scaled guest surface pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HostPixelGeometry {
+    cell_width: f32,
+    cell_height: f32,
+}
+
+impl HostPixelGeometry {
+    fn from_cell_size(width: f32, height: f32) -> Option<Self> {
+        if width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0 {
+            Some(Self {
+                cell_width: width,
+                cell_height: height,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn from_window_size(ws: termina::WindowSize) -> Option<Self> {
+        let px_w = ws.pixel_width.filter(|&w| w > 0)?;
+        let px_h = ws.pixel_height.filter(|&h| h > 0)?;
+        if ws.cols == 0 || ws.rows == 0 {
+            return None;
+        }
+        Self::from_cell_size(
+            f32::from(px_w) / f32::from(ws.cols),
+            f32::from(px_h) / f32::from(ws.rows),
+        )
+    }
+}
+
+/// Resolve host cell pixel geometry from probe responses and `TIOCGWINSZ`,
+/// returning `None` unless the host terminal confirmed DEC mode 1016 support
+/// AND valid non-zero cell pixel dimensions were determined.
+fn resolve_host_pixel_geometry(
+    supports_sgr_pixels: bool,
+    cell_size_report: Option<(f32, f32)>,
+    text_area_report: Option<(f32, f32)>,
+    ws: termina::WindowSize,
+) -> Option<HostPixelGeometry> {
+    if !supports_sgr_pixels {
+        return None;
+    }
+    if let Some((cw, ch)) = cell_size_report
+        && let Some(geom) = HostPixelGeometry::from_cell_size(cw, ch)
+    {
+        return Some(geom);
+    }
+    if let Some((tw, th)) = text_area_report
+        && ws.cols > 0
+        && ws.rows > 0
+        && let Some(geom) =
+            HostPixelGeometry::from_cell_size(tw / f32::from(ws.cols), th / f32::from(ws.rows))
+    {
+        return Some(geom);
+    }
+    HostPixelGeometry::from_window_size(ws)
+}
+
+/// Probe the host terminal for DEC mode 1016 (SGR-Pixels) support and cell
+/// pixel dimensions using `termina`'s own `EventReader` with a `DA1` fence so
+/// no response bytes leak into the recording loop and user input stays buffered.
+fn probe_host_sgr_pixels(
+    host_terminal: &mut termina::PlatformTerminal,
+    ws: termina::WindowSize,
+) -> Option<HostPixelGeometry> {
+    use std::io::Write;
+    use termina::Terminal as TerminaTerminalTrait;
+    use termina::escape::csi::{
+        Csi, DecModeSetting, DecPrivateMode, DecPrivateModeCode, Device, Mode, Window,
+    };
+
+    let write_ok = write!(
+        host_terminal,
+        "{}{}{}{}",
+        Csi::Mode(Mode::QueryDecPrivateMode(DecPrivateMode::Code(
+            DecPrivateModeCode::SGRPixelsMouse
+        ))),
+        Csi::Window(Box::new(Window::ReportCellSizePixels)),
+        Csi::Window(Box::new(Window::ReportTextAreaSizePixels)),
+        Csi::Device(Device::RequestPrimaryDeviceAttributes),
+    )
+    .is_ok()
+        && host_terminal.flush().is_ok();
+
+    if !write_ok {
+        return None;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut supports_sgr_pixels = false;
+    let mut cell_size_report: Option<(f32, f32)> = None;
+    let mut text_area_report: Option<(f32, f32)> = None;
+
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match host_terminal.poll(|ev| ev.is_escape(), Some(remaining)) {
+            Ok(true) => match host_terminal.read(|ev| ev.is_escape()) {
+                Ok(termina::Event::Csi(Csi::Mode(Mode::ReportDecPrivateMode {
+                    mode: DecPrivateMode::Code(DecPrivateModeCode::SGRPixelsMouse),
+                    setting,
+                }))) => {
+                    supports_sgr_pixels = matches!(
+                        setting,
+                        DecModeSetting::Set
+                            | DecModeSetting::Reset
+                            | DecModeSetting::PermanentlySet
+                    );
+                }
+                Ok(termina::Event::Csi(Csi::Window(win))) => match *win {
+                    Window::ReportCellSizePixelsResponse {
+                        width: Some(w),
+                        height: Some(h),
+                    } if w > 0 && h > 0 => {
+                        cell_size_report = Some((w as f32, h as f32));
+                    }
+                    Window::ReportTextAreaSizePixelsResponse {
+                        width: Some(w),
+                        height: Some(h),
+                    } if w > 0 && h > 0 => {
+                        text_area_report = Some((w as f32, h as f32));
+                    }
+                    _ => {}
+                },
+                Ok(termina::Event::Csi(Csi::Device(Device::DeviceAttributes(_)))) => {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+
+    resolve_host_pixel_geometry(supports_sgr_pixels, cell_size_report, text_area_report, ws)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TranslatedHostMouse {
+    host_col: u16,
+    host_row: u16,
+    pty_row: u16,
+    /// Visual mouse position in cell-center coordinates for GIF/SVG overlay.
+    visual_pos: (f32, f32),
+    /// Scaled pixel coordinates in the guest PTY surface (`None` in cell mode).
+    guest_pixel_coords: Option<(u16, u16)>,
+}
+
+/// Translate a `termina::event::MouseEvent`'s `(column, row)` from either
+/// cell coordinates (SGR 1006) or 0-based host pixels (SGR-Pixels 1016) into
+/// host cell coordinates, guest PTY cell coordinates, visual cursor position,
+/// and guest surface pixels.
+#[allow(clippy::too_many_arguments)]
+fn translate_host_mouse(
+    raw_x: u16,
+    raw_y: u16,
+    pixel_geom: Option<HostPixelGeometry>,
+    header_height: u16,
+    guest_cols: u16,
+    guest_rows: u16,
+    guest_cell_w: u32,
+    guest_cell_h: u32,
+) -> TranslatedHostMouse {
+    let header_rows = header_height + 1;
+    let Some(geom) = pixel_geom else {
+        let pty_row = raw_y.saturating_sub(header_rows);
+        return TranslatedHostMouse {
+            host_col: raw_x,
+            host_row: raw_y,
+            pty_row,
+            visual_pos: (f32::from(raw_x), f32::from(pty_row)),
+            guest_pixel_coords: None,
+        };
+    };
+
+    let frac_host_col = f32::from(raw_x) / geom.cell_width;
+    let frac_host_row = f32::from(raw_y) / geom.cell_height;
+    let host_col = frac_host_col.floor().max(0.0) as u16;
+    let host_row = frac_host_row.floor().max(0.0) as u16;
+    let pty_row = host_row.saturating_sub(header_rows);
+
+    let max_col = f32::from(guest_cols.max(1));
+    let max_row = f32::from(guest_rows.max(1));
+    let pty_frac_col = frac_host_col.clamp(0.0, max_col);
+    let pty_frac_row = (frac_host_row - f32::from(header_rows)).clamp(0.0, max_row);
+
+    let surface_w = u32::from(guest_cols)
+        .saturating_mul(guest_cell_w.max(1))
+        .saturating_sub(1);
+    let surface_h = u32::from(guest_rows)
+        .saturating_mul(guest_cell_h.max(1))
+        .saturating_sub(1);
+    let guest_px_x = (pty_frac_col * guest_cell_w.max(1) as f32)
+        .floor()
+        .clamp(0.0, surface_w as f32) as u16;
+    let guest_px_y = (pty_frac_row * guest_cell_h.max(1) as f32)
+        .floor()
+        .clamp(0.0, surface_h as f32) as u16;
+
+    // Renderers add `+ 0.5 * cell` to `mouse_cursor`, so subtract `0.5` here
+    // to map surface-edge fractional cells onto exact pixel positions.
+    let visual_pos = (pty_frac_col - 0.5, pty_frac_row - 0.5);
+
+    TranslatedHostMouse {
+        host_col,
+        host_row,
+        pty_row,
+        visual_pos,
+        guest_pixel_coords: Some((guest_px_x, guest_px_y)),
+    }
+}
+
 /// Interactive PTY multiplexer that records inputs to a `.tape` file and streams
 /// captured frames to a background GIF/SVG/JSON renderer.
 pub fn record(
@@ -629,7 +871,7 @@ pub fn record(
     let cols = override_cols.unwrap_or(ws.cols);
     let rows = override_rows.unwrap_or(ws.rows.saturating_sub(2));
     if cols == 0 || rows == 0 {
-        bail!("terminal dimensions are too small for EVP recording");
+        bail!("terminal dimensions are too small for evp recording");
     }
 
     // Snapshot original cooked termios BEFORE entering raw mode so `Drop`
@@ -640,12 +882,24 @@ pub fn record(
         .enter_raw_mode()
         .context("entering raw mode")?;
 
+    let mut host_pixel_geom = probe_host_sgr_pixels(&mut host_terminal, ws);
+    let mouse_coord_mode = if host_pixel_geom.is_some() {
+        DecPrivateModeCode::SGRPixelsMouse
+    } else {
+        DecPrivateModeCode::SGRMouse
+    };
+    info!(
+        sgr_pixels = host_pixel_geom.is_some(),
+        ?host_pixel_geom,
+        "configured host terminal mouse coordinate mode"
+    );
+
     for code in [
         DecPrivateModeCode::ClearAndEnableAlternateScreen,
         DecPrivateModeCode::MouseTracking,
         DecPrivateModeCode::ButtonEventMouse,
         DecPrivateModeCode::AnyEventMouse,
-        DecPrivateModeCode::SGRMouse,
+        mouse_coord_mode,
         DecPrivateModeCode::BracketedPaste,
     ] {
         write!(
@@ -800,6 +1054,7 @@ pub fn record(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("output.gif");
+        let is_buffered_output = OutputStatus::is_buffered_path(&out_path);
         let cursor_accent = settings.theme.cursor_accent_rgb().ok().flatten();
         let mut current_mouse_col = 0u16;
         let mut current_mouse_row = 0u16;
@@ -812,7 +1067,12 @@ pub fn record(
         let mut click_here_cells: Vec<(u16, u16)> = Vec::new();
         let mut header_height = 1u16;
         let mut last_rendered_frame: Option<RawFrame> = None;
-        let mut cached_out_size = 0u64;
+        let mut captured_frames = 0u64;
+        let mut cached_out_status = if is_buffered_output {
+            OutputStatus::Buffered { frames: 0 }
+        } else {
+            OutputStatus::LiveBytes(0)
+        };
 
         let mut render_state = RenderState::new()?;
         let mut row_it = RowIterator::new()?;
@@ -887,8 +1147,18 @@ pub fn record(
                             }
                         }
                         termina::Event::Mouse(mouse_event) => {
-                            let col = mouse_event.column;
-                            let row = mouse_event.row;
+                            let translated = translate_host_mouse(
+                                mouse_event.column,
+                                mouse_event.row,
+                                host_pixel_geom,
+                                header_height,
+                                cols,
+                                rows,
+                                cfg.cell_width_px,
+                                cfg.cell_height_px,
+                            );
+                            let col = translated.host_col;
+                            let row = translated.host_row;
                             host_mouse_pos = Some((col, row));
 
                             let is_click_here = click_here_cells.contains(&(col, row));
@@ -911,7 +1181,7 @@ pub fn record(
                                         start_time.elapsed(),
                                         host_mouse_pos,
                                         out_filename,
-                                        cached_out_size,
+                                        cached_out_status,
                                     )
                                 {
                                     header_height = height;
@@ -923,7 +1193,7 @@ pub fn record(
                             let Some((action, button)) = map_termina_mouse(mouse_event.kind) else {
                                 continue;
                             };
-                            let pty_row = row.saturating_sub(header_height + 1);
+                            let pty_row = translated.pty_row;
                             if col >= cols || pty_row >= rows {
                                 continue;
                             }
@@ -949,7 +1219,11 @@ pub fn record(
                             } else {
                                 MouseState::Moving
                             };
-                            current_mouse_pos = Some((f32::from(col), f32::from(pty_row), mouse_state));
+                            current_mouse_pos = Some((
+                                translated.visual_pos.0,
+                                translated.visual_pos.1,
+                                mouse_state,
+                            ));
 
                             let is_drag = action == MouseAction::Motion && is_dragging;
                             let is_move = action == MouseAction::Motion && !is_dragging;
@@ -1060,7 +1334,7 @@ pub fn record(
                                     button,
                                     col,
                                     row: pty_row,
-                                    pixel_coords: None,
+                                    pixel_coords: translated.guest_pixel_coords,
                                     mods: ev_mods,
                                     cols,
                                     rows,
@@ -1089,6 +1363,13 @@ pub fn record(
                             pty.write(&payload);
                         }
                         termina::Event::WindowResized(ws) => {
+                            // Keep pixel-to-cell ratio in sync if the host terminal font
+                            // or DPI changed while in SGR-Pixels mode.
+                            if host_pixel_geom.is_some()
+                                && let Some(updated) = HostPixelGeometry::from_window_size(ws)
+                            {
+                                host_pixel_geom = Some(updated);
+                            }
                             // Resize only the host Ratatui viewport; keep the recorded
                             // guest PTY & libghostty dimensions locked so fixed-dimension
                             // GIF/SVG/JSON output streams remain valid.
@@ -1122,7 +1403,16 @@ pub fn record(
                         }
                         frame.mouse_cursor = current_mouse_pos;
 
-                        cached_out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                        captured_frames += 1;
+                        cached_out_status = if is_buffered_output {
+                            OutputStatus::Buffered {
+                                frames: captured_frames,
+                            }
+                        } else {
+                            OutputStatus::LiveBytes(
+                                std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0),
+                            )
+                        };
                         let draw_res = {
                             let _draw_timer = crate::telemetry::ScopeTimer::new("record_draw_terminal_state");
                             draw_terminal_state(
@@ -1131,7 +1421,7 @@ pub fn record(
                                 elapsed,
                                 host_mouse_pos,
                                 out_filename,
-                                cached_out_size,
+                                cached_out_status,
                             )
                         };
                         if let Ok((height, cells)) = draw_res {
@@ -1196,7 +1486,15 @@ pub fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::format_size;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use ratatui::{buffer::Buffer, layout::Rect};
+
+    use super::{
+        HostPixelGeometry, OutputStatus, format_size, layout_header, resolve_host_pixel_geometry,
+        translate_host_mouse,
+    };
 
     #[test]
     fn test_format_size() {
@@ -1211,5 +1509,140 @@ mod tests {
         assert_eq!(format_size(999900), "1.00MB");
         assert_eq!(format_size(1000000), "1.00MB");
         assert_eq!(format_size(34600000), "34.6MB");
+    }
+
+    #[test]
+    fn output_status_distinguishes_streaming_gif_from_buffered_formats() {
+        assert!(!OutputStatus::is_buffered_path(Path::new("demo.gif")));
+        assert!(!OutputStatus::is_buffered_path(Path::new("DEMO.GIF")));
+        assert!(OutputStatus::is_buffered_path(Path::new("demo.svg")));
+        assert!(OutputStatus::is_buffered_path(Path::new("demo.svgz")));
+        assert!(OutputStatus::is_buffered_path(Path::new("demo.json")));
+
+        assert_eq!(OutputStatus::LiveBytes(0).format_label(), "0B");
+        assert_eq!(OutputStatus::LiveBytes(14_300).format_label(), "14.3kB");
+        assert_eq!(
+            OutputStatus::Buffered { frames: 0 }.format_label(),
+            "buffered"
+        );
+        assert_eq!(
+            OutputStatus::Buffered { frames: 42 }.format_label(),
+            "buffered, 42f"
+        );
+    }
+
+    #[test]
+    fn layout_header_renders_buffered_status_and_tracks_click_target() {
+        let area = Rect::new(0, 0, 60, 4);
+        let mut buf = Buffer::empty(area);
+        let res = layout_header(
+            Some(&mut buf),
+            area,
+            Duration::from_secs(7),
+            true,
+            false,
+            "demo.svg",
+            OutputStatus::Buffered { frames: 120 },
+        );
+        assert_eq!(res.height, 2);
+
+        let rendered: String = (0..res.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(rendered.contains("evp recording active (7s) [demo.svg: buffered, 120f]."));
+
+        let clicked_text: String = res
+            .click_cells
+            .iter()
+            .map(|&(x, y)| buf[(x, y)].symbol())
+            .collect();
+        assert_eq!(clicked_text, "click here");
+    }
+
+    #[test]
+    fn host_pixel_geometry_precedence_and_fallback() {
+        let ws = termina::WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: Some(800),
+            pixel_height: Some(480),
+        };
+
+        // Disabled when mode 1016 is unsupported.
+        assert_eq!(
+            resolve_host_pixel_geometry(false, Some((10.0, 20.0)), Some((800.0, 480.0)), ws),
+            None
+        );
+        // Prefers CSI 16t cell report over CSI 14t and winsize.
+        assert_eq!(
+            resolve_host_pixel_geometry(true, Some((12.0, 24.0)), Some((800.0, 480.0)), ws),
+            Some(HostPixelGeometry {
+                cell_width: 12.0,
+                cell_height: 24.0,
+            })
+        );
+        // Falls back to CSI 14t text area divided by cols/rows.
+        assert_eq!(
+            resolve_host_pixel_geometry(true, None, Some((960.0, 576.0)), ws),
+            Some(HostPixelGeometry {
+                cell_width: 12.0,
+                cell_height: 24.0,
+            })
+        );
+        // Falls back to TIOCGWINSZ pixel dimensions.
+        assert_eq!(
+            resolve_host_pixel_geometry(true, None, None, ws),
+            Some(HostPixelGeometry {
+                cell_width: 10.0,
+                cell_height: 20.0,
+            })
+        );
+        // Returns None if no source has non-zero pixel dimensions.
+        let zero_ws = termina::WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: Some(0),
+            pixel_height: Some(0),
+        };
+        assert_eq!(resolve_host_pixel_geometry(true, None, None, zero_ws), None);
+    }
+
+    #[test]
+    fn translate_host_mouse_scales_pixels_and_offsets_header() {
+        // Host cells are 10x20, guest rendered cells are 14x30, header_height=1 (2 rows total).
+        let geom = Some(HostPixelGeometry {
+            cell_width: 10.0,
+            cell_height: 20.0,
+        });
+        // Click at exact center of host cell (3, 5) => pty cell (3, 3):
+        // px = (3.5 * 10, 5.5 * 20) = (35, 110).
+        let t = translate_host_mouse(35, 110, geom, 1, 80, 24, 14, 30);
+        assert_eq!(t.host_col, 3);
+        assert_eq!(t.host_row, 5);
+        assert_eq!(t.pty_row, 3);
+        // Visual cursor aligns cleanly on cell center (3.0, 3.0).
+        assert!((t.visual_pos.0 - 3.0).abs() < 1e-4);
+        assert!((t.visual_pos.1 - 3.0).abs() < 1e-4);
+        // Guest pixels scale cleanly: (3.5 * 14 = 49, 3.5 * 30 = 105).
+        assert_eq!(t.guest_pixel_coords, Some((49, 105)));
+
+        // Sub-cell pixel offset (top-left quarter of cell (3, 3)):
+        // host px = (32, 105) => frac (3.2, 3.25) => guest px = (44, 97).
+        let t_sub = translate_host_mouse(32, 105, geom, 1, 80, 24, 14, 30);
+        assert_eq!(t_sub.host_col, 3);
+        assert_eq!(t_sub.pty_row, 3);
+        assert_eq!(t_sub.guest_pixel_coords, Some((44, 97)));
+
+        // Standard SGR 1006 mode passes cells directly without pixel coords.
+        let t_cell = translate_host_mouse(3, 5, None, 1, 80, 24, 14, 30);
+        assert_eq!(t_cell.host_col, 3);
+        assert_eq!(t_cell.pty_row, 3);
+        assert_eq!(t_cell.visual_pos, (3.0, 3.0));
+        assert_eq!(t_cell.guest_pixel_coords, None);
     }
 }
