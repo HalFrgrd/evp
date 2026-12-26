@@ -8,9 +8,11 @@
 //! [`gif::DisposalMethod::Keep`].
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
-    io::BufWriter,
+    io::{BufWriter, Write as _},
     path::{Path, PathBuf},
+    rc::Rc,
     thread::{self, JoinHandle},
 };
 
@@ -103,6 +105,22 @@ impl PixelRect {
                 });
             }
         }
+    }
+}
+
+/// Single-threaded handle to a [`BufWriter`] so `gif::Encoder` batches 255-byte LZW
+/// sub-blocks in RAM while still letting the worker flush once per completed frame
+/// (keeping live file size visible during `evp record`).
+#[derive(Clone)]
+struct SharedBufWriter(Rc<RefCell<BufWriter<std::fs::File>>>);
+
+impl std::io::Write for SharedBufWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.borrow_mut().flush()
     }
 }
 
@@ -649,7 +667,7 @@ fn run_gif_stream_worker(
         font_set.clone()
     };
 
-    let mut encoder: Option<gif::Encoder<BufWriter<std::fs::File>>> = None;
+    let mut encoder: Option<(gif::Encoder<SharedBufWriter>, SharedBufWriter)> = None;
 
     let mut glyph_cache = GlyphCache::new();
     let mut ascii_cache = AsciiGlyphCache::new();
@@ -858,11 +876,12 @@ fn run_gif_stream_worker(
         };
 
         if let Some(pending) = pending_frame.take() {
-            let enc = ensure_gif_encoder(&mut encoder, &out, cfg, &flattened_palette)?;
+            let (enc, writer) = ensure_gif_encoder(&mut encoder, &out, cfg, &flattened_palette)?;
             let delay_ms = next_sub.t_ms.saturating_sub(pending.t_ms);
             {
                 let _write_timer = crate::telemetry::ScopeTimer::new("gif_write_frame");
                 write_gif_frame(enc, pending, delay_ms)?;
+                writer.flush().context("flush gif frame")?;
             }
             frame_index += 1;
         }
@@ -871,11 +890,12 @@ fn run_gif_stream_worker(
     }
 
     if let Some(pending) = pending_frame.take() {
-        let enc = ensure_gif_encoder(&mut encoder, &out, cfg, &flattened_palette)?;
+        let (enc, writer) = ensure_gif_encoder(&mut encoder, &out, cfg, &flattened_palette)?;
         let delay_ms = last_seen_t_ms.saturating_sub(pending.t_ms).max(33);
         {
             let _write_timer = crate::telemetry::ScopeTimer::new("gif_write_frame");
             write_gif_frame(enc, pending, delay_ms)?;
+            writer.flush().context("flush gif frame")?;
         }
         frame_index += 1;
     }
@@ -884,26 +904,26 @@ fn run_gif_stream_worker(
         return Err(anyhow!("gif renderer received no frames"));
     }
 
-    if let Some(ref mut enc) = encoder {
+    if let Some((mut enc, mut writer)) = encoder.take() {
         let _finalize_timer = crate::telemetry::ScopeTimer::new("gif_finalize_comment");
         let elapsed_ms = start_time.elapsed().as_millis();
         let comment_str = format!("Created by evp | elapsed_ms={elapsed_ms} frames={frame_index}");
         let comment_bytes = comment_str.as_bytes();
         let len = comment_bytes.len().min(255);
         let _ = enc.write_raw_extension(gif::Extension::Comment.into(), &[&comment_bytes[..len]]);
+        drop(enc); // Emits GIF trailer (`0x3B`) into `writer`.
+        writer.flush().context("flush gif trailer")?;
     }
-
-    drop(encoder);
 
     Ok(())
 }
 
 fn ensure_gif_encoder<'a>(
-    encoder: &'a mut Option<gif::Encoder<BufWriter<std::fs::File>>>,
+    encoder: &'a mut Option<(gif::Encoder<SharedBufWriter>, SharedBufWriter)>,
     out: &Path,
     cfg: ViewportConfig,
     flattened_palette: &[u8; 768],
-) -> Result<&'a mut gif::Encoder<BufWriter<std::fs::File>>> {
+) -> Result<&'a mut (gif::Encoder<SharedBufWriter>, SharedBufWriter)> {
     if encoder.is_none() {
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
@@ -911,9 +931,12 @@ fn ensure_gif_encoder<'a>(
         }
         let file =
             std::fs::File::create(out).with_context(|| format!("create {}", out.display()))?;
-        let writer = BufWriter::with_capacity(256 * 1024, file);
+        let writer = SharedBufWriter(Rc::new(RefCell::new(BufWriter::with_capacity(
+            256 * 1024,
+            file,
+        ))));
         let mut enc = gif::Encoder::new(
-            writer,
+            writer.clone(),
             cfg.canvas_w as u16,
             cfg.canvas_h as u16,
             flattened_palette,
@@ -921,7 +944,7 @@ fn ensure_gif_encoder<'a>(
         .context("initialize gif encoder")?;
         enc.set_repeat(gif::Repeat::Infinite)
             .context("set gif repeat")?;
-        *encoder = Some(enc);
+        *encoder = Some((enc, writer));
     }
     Ok(encoder.as_mut().expect("encoder initialized"))
 }
