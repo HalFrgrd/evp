@@ -7,7 +7,7 @@ members = [
 
 [package]
 name = "evp"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 license = "MIT"
 description = "Record terminal sessions from VHS-style .tape scripts into GIFs or SVGs"
