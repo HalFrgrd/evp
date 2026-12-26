@@ -186,6 +186,7 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> Result<()> {
+    evp::kitty::ensure_png_decoder_installed();
     let cli = Cli::parse();
     run_cli(cli)
 }
@@ -663,6 +664,7 @@ mod tests {
             letter_spacing: 0.0,
             frame_style: FrameStyle::default(),
             render_settings: None,
+            images: Vec::new(),
             frames: vec![Frame::Key {
                 t_ms: 0,
                 cursor: None,
@@ -672,6 +674,7 @@ mod tests {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: vec![blank; 80 * 24],
             }],
         }

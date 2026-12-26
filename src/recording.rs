@@ -7,10 +7,13 @@
 //! against the prior one. This dramatically shrinks JSON serialisation while
 //! still being a lossless representation of the captured terminal state.
 
+use std::{collections::HashMap, sync::Arc};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     FrameStyle, Theme,
+    kitty::{decode_png_base64_to_rgba, encode_rgba_crop_to_png_base64},
     render_common::{RenderOptions, ViewportConfig},
 };
 
@@ -58,6 +61,62 @@ pub enum MouseState {
     Dragging,
 }
 
+/// Stacking layer for a terminal graphics placement (Kitty graphics protocol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageLayer {
+    /// Drawn beneath cell backgrounds (`z < i32::MIN / 2`).
+    BelowBackground,
+    /// Drawn above cell backgrounds and below text (`i32::MIN / 2 <= z < 0`).
+    BelowText,
+    /// Drawn above text (`z >= 0`).
+    AboveText,
+}
+
+/// Decoded packed 8-bit RGBA image buffer shared across frames via [`Arc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageData {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major 8-bit RGBA pixels (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+/// One visible terminal graphics placement on a frame, positioned in pixels
+/// relative to the viewport content origin (`content_x`, `content_y`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePlacement {
+    /// Stable cache key referencing an entry in [`RawFrame::images`] / [`Recording::images`].
+    pub image_key: u64,
+    pub layer: ImageLayer,
+    pub z: i32,
+    /// Destination top-left X in pixels relative to `content_x` (may be negative).
+    pub x_px: i32,
+    /// Destination top-left Y in pixels relative to `content_y` (may be negative).
+    pub y_px: i32,
+    /// Destination width in pixels.
+    pub width_px: u32,
+    /// Destination height in pixels.
+    pub height_px: u32,
+    /// Source crop X in image pixels.
+    pub src_x: u32,
+    /// Source crop Y in image pixels.
+    pub src_y: u32,
+    /// Source crop width in image pixels.
+    pub src_w: u32,
+    /// Source crop height in image pixels.
+    pub src_h: u32,
+}
+
+/// Deduplicated PNG-encoded image stored in a serialisable [`Recording`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedImage {
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: String,
+}
+
 /// A complete terminal grid plus cursor state, captured at a single point
 /// in time. Produced by the runner thread and optionally shipped over channels
 /// to raw-frame consumers.
@@ -82,6 +141,13 @@ pub struct RawFrame {
     pub mouse_cursor: Option<(f32, f32, MouseState)>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub title: Option<String>,
+    /// Active terminal graphics placements sorted in draw order (`layer`, `z`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_placements: Vec<ImagePlacement>,
+    /// Decoded RGBA image textures referenced by `image_placements`, shared
+    /// via [`Arc`] so cloning frames across renderers copies zero pixel bytes.
+    #[serde(skip)]
+    pub images: HashMap<u64, Arc<ImageData>>,
 }
 
 impl RawFrame {
@@ -95,6 +161,7 @@ impl RawFrame {
             && self.cursor_accent == other.cursor_accent
             && self.title == other.title
             && self.mouse_cursor == other.mouse_cursor
+            && self.image_placements == other.image_placements
             && self.cells == other.cells
     }
 }
@@ -125,6 +192,8 @@ pub enum Frame {
         mouse_cursor: Option<(f32, f32, MouseState)>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        image_placements: Vec<ImagePlacement>,
         cells: Vec<CellSnap>,
     },
     Diff {
@@ -140,6 +209,8 @@ pub enum Frame {
         mouse_cursor: Option<(f32, f32, MouseState)>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        image_placements: Vec<ImagePlacement>,
         changes: Vec<CellChange>,
     },
 }
@@ -254,6 +325,9 @@ pub struct Recording {
     /// Optional render-time presentation metadata for lossless `.json` re-rendering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_settings: Option<RecordingRenderSettings>,
+    /// Deduplicated terminal graphics images referenced by frame `image_placements`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<RecordedImage>,
     pub frames: Vec<Frame>,
 }
 
@@ -271,6 +345,8 @@ pub struct RecordingConfig {
 pub struct RecordingBuilder {
     cfg: RecordingConfig,
     frames: Vec<Frame>,
+    images: Vec<RecordedImage>,
+    seen_image_keys: std::collections::HashSet<u64>,
     last_dense: Option<RawFrame>,
     frames_since_key: u32,
 }
@@ -280,12 +356,29 @@ impl RecordingBuilder {
         Self {
             cfg,
             frames: Vec::new(),
+            images: Vec::new(),
+            seen_image_keys: std::collections::HashSet::new(),
             last_dense: None,
             frames_since_key: 0,
         }
     }
 
     pub fn push_raw(&mut self, frame: RawFrame) {
+        for placement in &frame.image_placements {
+            if self.seen_image_keys.insert(placement.image_key)
+                && let Some(img) = frame.images.get(&placement.image_key)
+                && let Ok(png_base64) =
+                    encode_rgba_crop_to_png_base64(img, 0, 0, img.width, img.height)
+            {
+                self.images.push(RecordedImage {
+                    key: placement.image_key,
+                    width: img.width,
+                    height: img.height,
+                    png_base64,
+                });
+            }
+        }
+
         let is_key = match &self.last_dense {
             None => true,
             Some(prev) => {
@@ -305,6 +398,7 @@ impl RecordingBuilder {
                 cursor_accent: frame.cursor_accent,
                 mouse_cursor: frame.mouse_cursor,
                 title: frame.title.clone(),
+                image_placements: frame.image_placements.clone(),
                 cells: frame.cells.clone(),
             });
             self.frames_since_key = 0;
@@ -328,6 +422,7 @@ impl RecordingBuilder {
                 cursor_accent: frame.cursor_accent,
                 mouse_cursor: frame.mouse_cursor,
                 title: frame.title.clone(),
+                image_placements: frame.image_placements.clone(),
                 changes,
             });
             self.frames_since_key += 1;
@@ -349,6 +444,7 @@ impl RecordingBuilder {
             letter_spacing: self.cfg.viewport.letter_spacing,
             frame_style: self.cfg.viewport.frame_style,
             render_settings: self.cfg.render_settings,
+            images: self.images,
             frames: self.frames,
         }
     }
@@ -402,6 +498,7 @@ impl Recording {
         let mut cursor_accent;
         let mut mouse_cursor;
         let mut title;
+        let mut image_placements;
         match &self.frames[key_i] {
             Frame::Key {
                 t_ms: t,
@@ -412,6 +509,7 @@ impl Recording {
                 cursor_accent: ca,
                 mouse_cursor: mc,
                 title: ttl,
+                image_placements: imgs,
                 cells: cs,
             } => {
                 cells = cs.clone();
@@ -423,6 +521,7 @@ impl Recording {
                 cursor_accent = *ca;
                 mouse_cursor = *mc;
                 title = ttl.clone();
+                image_placements = imgs.clone();
             }
             Frame::Diff { .. } => unreachable!(),
         }
@@ -440,6 +539,7 @@ impl Recording {
                     cursor_accent: ca,
                     mouse_cursor: mc,
                     title: ttl,
+                    image_placements: imgs,
                     changes,
                 } => {
                     t_ms = *t;
@@ -450,6 +550,7 @@ impl Recording {
                     cursor_accent = *ca;
                     mouse_cursor = *mc;
                     title = ttl.clone();
+                    image_placements = imgs.clone();
                     for ch in changes {
                         if let Some(slot) = cells.get_mut(ch.idx as usize) {
                             *slot = ch.cell.clone();
@@ -457,6 +558,17 @@ impl Recording {
                     }
                 }
                 Frame::Key { .. } => unreachable!(),
+            }
+        }
+        let mut images = HashMap::new();
+        if !image_placements.is_empty() && !self.images.is_empty() {
+            for pl in &image_placements {
+                if !images.contains_key(&pl.image_key)
+                    && let Some(rec_img) = self.images.iter().find(|im| im.key == pl.image_key)
+                    && let Ok(decoded) = decode_png_base64_to_rgba(&rec_img.png_base64)
+                {
+                    images.insert(pl.image_key, Arc::new(decoded));
+                }
             }
         }
         Some(RawFrame {
@@ -471,16 +583,25 @@ impl Recording {
             cursor_accent,
             mouse_cursor,
             title,
+            image_placements,
+            images,
         })
     }
 
     /// Incrementally reconstruct every frame in `0..self.frames.len()` in O(N) time
     /// instead of replaying diffs from the previous keyframe on every index.
     pub fn reconstruct_iter(&self) -> ReconstructIter<'_> {
+        let mut decoded_images = HashMap::new();
+        for rec_img in &self.images {
+            if let Ok(decoded) = decode_png_base64_to_rgba(&rec_img.png_base64) {
+                decoded_images.insert(rec_img.key, Arc::new(decoded));
+            }
+        }
         ReconstructIter {
             rec: self,
             idx: 0,
             total: (self.cols as usize) * (self.rows as usize),
+            decoded_images,
             state: None,
         }
     }
@@ -491,7 +612,20 @@ pub struct ReconstructIter<'a> {
     rec: &'a Recording,
     idx: usize,
     total: usize,
+    decoded_images: HashMap<u64, Arc<ImageData>>,
     state: Option<RawFrame>,
+}
+
+impl ReconstructIter<'_> {
+    fn frame_images_for(&self, placements: &[ImagePlacement]) -> HashMap<u64, Arc<ImageData>> {
+        let mut map = HashMap::new();
+        for pl in placements {
+            if let Some(arc) = self.decoded_images.get(&pl.image_key) {
+                map.entry(pl.image_key).or_insert_with(|| Arc::clone(arc));
+            }
+        }
+        map
+    }
 }
 
 impl Iterator for ReconstructIter<'_> {
@@ -511,12 +645,14 @@ impl Iterator for ReconstructIter<'_> {
                 cursor_accent,
                 mouse_cursor,
                 title,
+                image_placements,
                 cells,
             } => {
                 if cells.len() != self.total {
                     self.state = None;
                     return Some(None);
                 }
+                let images = self.frame_images_for(image_placements);
                 let raw = RawFrame {
                     t_ms: *t_ms,
                     cols: self.rec.cols,
@@ -529,6 +665,8 @@ impl Iterator for ReconstructIter<'_> {
                     cursor_accent: *cursor_accent,
                     mouse_cursor: *mouse_cursor,
                     title: title.clone(),
+                    image_placements: image_placements.clone(),
+                    images,
                 };
                 self.state = Some(raw.clone());
                 Some(Some(raw))
@@ -542,8 +680,10 @@ impl Iterator for ReconstructIter<'_> {
                 cursor_accent,
                 mouse_cursor,
                 title,
+                image_placements,
                 changes,
             } => {
+                let images = self.frame_images_for(image_placements);
                 let Some(state) = self.state.as_mut() else {
                     return Some(None);
                 };
@@ -555,6 +695,8 @@ impl Iterator for ReconstructIter<'_> {
                 state.cursor_accent = *cursor_accent;
                 state.mouse_cursor = *mouse_cursor;
                 state.title = title.clone();
+                state.image_placements = image_placements.clone();
+                state.images = images;
                 for ch in changes {
                     if let Some(slot) = state.cells.get_mut(ch.idx as usize) {
                         *slot = ch.cell.clone();

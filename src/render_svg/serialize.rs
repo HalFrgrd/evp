@@ -630,6 +630,27 @@ pub struct TitleSegment {
     pub end_ms: u32,
 }
 
+/// Deduplicated PNG image asset placed inside SVG `<defs>` for Kitty graphics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgImageDef {
+    pub id: String,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub png_base64: String,
+}
+
+/// One timed Kitty graphics placement rendered via `<use href="#..."/>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgImageSpan {
+    pub def_id: String,
+    pub layer: crate::recording::ImageLayer,
+    pub z: i32,
+    pub x: i32,
+    pub y: i32,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
 pub struct SvgDoc {
     pub canvas_w: u32,
     pub canvas_h: u32,
@@ -644,6 +665,7 @@ pub struct SvgDoc {
     pub frame_bg_h: u32,
     pub frame_bg_fill: [u8; 3],
     pub frame_clip_path: Option<(u32, u32, u32, u32, u32)>, // x, y, w, h, radius
+    pub viewport_rect: (u32, u32, u32, u32),                // x, y, w, h
     pub window_shadow: bool,
     pub window_bar_circles: Vec<WindowBarCircle>,
     pub master_timer_dur: f32,
@@ -651,6 +673,8 @@ pub struct SvgDoc {
     pub text_elements: Vec<TextElement>,
     pub cursor_rects: Vec<CursorRect>,
     pub mouse_spans: Vec<MouseSpan>,
+    pub image_defs: Vec<SvgImageDef>,
+    pub image_spans: Vec<SvgImageSpan>,
     pub is_static: bool,
     pub bar_h: u32,
     pub title_segments: Vec<TitleSegment>,
@@ -1343,13 +1367,30 @@ impl SvgDoc {
             ));
         }
 
-        // Defs (clip path and/or floating drop shadow filter)
-        if self.frame_clip_path.is_some() || self.window_shadow {
+        // Defs (clip path, floating drop shadow filter, and deduplicated Kitty image assets)
+        if self.frame_clip_path.is_some() || self.window_shadow || !self.image_defs.is_empty() {
             s.push_str("<defs>");
             if let Some((x, y, w, h, r)) = self.frame_clip_path {
                 s.push_str(&format!(
                     r#"<clipPath id="frame-clip"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" ry="{r}"/></clipPath>"#,
                 ));
+            }
+            if !self.image_defs.is_empty() {
+                let (vx, vy, vw, vh) = self.viewport_rect;
+                let _ = write!(
+                    s,
+                    r#"<clipPath id="vp-clip"><rect x="{vx}" y="{vy}" width="{vw}" height="{vh}"/></clipPath>"#,
+                );
+                for def in &self.image_defs {
+                    let _ = write!(
+                        s,
+                        r#"<image id="{id}" width="{w}" height="{h}" preserveAspectRatio="none" href="data:image/png;base64,{b64}"/>"#,
+                        id = def.id,
+                        w = def.width_px,
+                        h = def.height_px,
+                        b64 = def.png_base64,
+                    );
+                }
             }
             if self.window_shadow {
                 s.push_str(
@@ -1458,6 +1499,18 @@ impl SvgDoc {
             ));
         }
 
+        let has_frame_clip = self.frame_clip_path.is_some();
+
+        // Kitty graphics layer 1: below cell backgrounds
+        write_image_layer(
+            &mut s,
+            &self.image_spans,
+            crate::recording::ImageLayer::BelowBackground,
+            total_ms,
+            self.is_static,
+            has_frame_clip,
+        );
+
         // Background rects: hoist shared `clip-path` once and group non-scrolling rects
         // sharing identical `(start_ms, end_ms)` into one `<g class="h"><set .../>`.
         if !self.bg_rects.is_empty() {
@@ -1550,6 +1603,16 @@ impl SvgDoc {
                 s.push_str("</g>");
             }
         }
+
+        // Kitty graphics layer 2: above cell backgrounds and below text
+        write_image_layer(
+            &mut s,
+            &self.image_spans,
+            crate::recording::ImageLayer::BelowText,
+            total_ms,
+            self.is_static,
+            has_frame_clip,
+        );
 
         // Text elements: partition non-scrolling non-box tspans by `(start_ms, end_ms)`
         // so spans sharing an interval share one `<g class="h"><set .../>`. Coalesce
@@ -1739,11 +1802,65 @@ impl SvgDoc {
         // Cursor rects
         s.push_str(&serialize_cursor_rects(&self.cursor_rects, total_ms));
 
+        // Kitty graphics layer 3: above text
+        write_image_layer(
+            &mut s,
+            &self.image_spans,
+            crate::recording::ImageLayer::AboveText,
+            total_ms,
+            self.is_static,
+            has_frame_clip,
+        );
+
         // Mouse elements
         s.push_str(&serialize_mouse_elements(&self.mouse_spans, total_ms));
 
         s.push_str("\n</svg>\n");
         s
+    }
+}
+
+fn write_image_layer(
+    out: &mut String,
+    spans: &[SvgImageSpan],
+    layer: crate::recording::ImageLayer,
+    total_ms: u32,
+    is_static_doc: bool,
+    has_frame_clip: bool,
+) {
+    let layer_spans: Vec<&SvgImageSpan> = spans.iter().filter(|sp| sp.layer == layer).collect();
+    if layer_spans.is_empty() {
+        return;
+    }
+    if has_frame_clip {
+        out.push_str(r#"<g clip-path="url(#frame-clip)">"#);
+    }
+    out.push_str(r#"<g clip-path="url(#vp-clip)">"#);
+    for sp in layer_spans {
+        let static_span = is_static_doc || is_static(sp.start_ms, sp.end_ms, total_ms);
+        if static_span {
+            let _ = write!(
+                out,
+                r##"<use href="#{id}" x="{x}" y="{y}"/>"##,
+                id = sp.def_id,
+                x = sp.x,
+                y = sp.y
+            );
+        } else {
+            let _ = write!(
+                out,
+                r##"<use href="#{id}" x="{x}" y="{y}" class="h">"##,
+                id = sp.def_id,
+                x = sp.x,
+                y = sp.y
+            );
+            write_visibility_set(out, sp.start_ms, sp.end_ms, total_ms);
+            out.push_str("</use>");
+        }
+    }
+    out.push_str("</g>");
+    if has_frame_clip {
+        out.push_str("</g>");
     }
 }
 

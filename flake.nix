@@ -1,5 +1,5 @@
 {
-  description = "EVP — record terminal sessions from VHS-style .tape scripts into GIFs or SVGs";
+  description = "evp — record terminal sessions from VHS-style .tape scripts into GIFs or SVGs";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -125,5 +125,14 @@
       overlays.default = final: _prev: {
         evp = self.packages.${final.stdenv.hostPlatform.system}.evp;
       };
+
+      formatter = forAllSystems ({ pkgs, ... }: pkgs.nixfmt);
+
+      checks = forAllSystems (
+        { system, ... }:
+        {
+          evp = self.packages.${system}.evp;
+        }
+      );
     };
 }

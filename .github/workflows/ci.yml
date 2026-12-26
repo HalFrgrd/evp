@@ -98,6 +98,19 @@ jobs:
           path: ci-binaries/*
           if-no-files-found: error
 
+  nix-check:
+    name: Nix Flake Check
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Evaluate flake outputs
+        run: nix flake check --no-build
+
   test:
     name: Test & Smoke Check
     needs: build
@@ -179,6 +192,7 @@ jobs:
           - floating_window
           - hello
           - keys
+          - kitty_graphics
           - margin
           - mouse
           - mouse_small

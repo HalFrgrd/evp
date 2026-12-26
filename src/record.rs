@@ -1077,6 +1077,7 @@ pub fn record(
         let mut render_state = RenderState::new()?;
         let mut row_it = RowIterator::new()?;
         let mut cell_it = CellIterator::new()?;
+        let mut kitty_capture = crate::kitty::KittyCaptureState::new()?;
         let mut last_cursor_moved_at = None;
         let mut prev_cursor_pos = None;
 
@@ -1387,10 +1388,13 @@ pub fn record(
                             &mut render_state,
                             &mut row_it,
                             &mut cell_it,
+                            &mut kitty_capture,
                             &mut terminal,
                             elapsed,
                             cols,
                             rows,
+                            cfg.cell_width_px,
+                            cfg.cell_height_px,
                             settings.cursor_blink,
                             &mut last_cursor_moved_at,
                             &mut prev_cursor_pos,

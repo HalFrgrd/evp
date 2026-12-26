@@ -43,6 +43,7 @@ mod serialize;
 mod tests;
 
 use std::{
+    collections::{HashMap, HashSet},
     fs::File,
     io::Write,
     path::{Path, PathBuf},
@@ -72,8 +73,8 @@ pub use self::optimize::{
     optimize_tspans,
 };
 pub use self::serialize::{
-    AnimatedProperty, BgRect, CursorRect, MouseSpan, StyleAnimation, StyleKeyframe, SvgDoc, TSpan,
-    TextElement, TitleSegment, WindowBarCircle, YAnimation,
+    AnimatedProperty, BgRect, CursorRect, MouseSpan, StyleAnimation, StyleKeyframe, SvgDoc,
+    SvgImageDef, SvgImageSpan, TSpan, TextElement, TitleSegment, WindowBarCircle, YAnimation,
 };
 
 /// Tunables for the SVG renderer.
@@ -902,6 +903,98 @@ fn render_from_frames_with_meta(
         }
     }
 
+    type ImageDefKey = (u64, u32, u32, u32, u32, u32, u32);
+    let mut image_defs: Vec<SvgImageDef> = Vec::new();
+    let mut image_def_map: HashMap<ImageDefKey, String> = HashMap::new();
+    let mut image_spans: Vec<SvgImageSpan> = Vec::new();
+
+    // Active Kitty placements tracked by `(def_id, layer, z, abs_x, abs_y)` -> `start_ms`
+    // so persistent images coalesce into a single timed `<use>` span across frames.
+    type ActiveImgKey = (String, crate::recording::ImageLayer, i32, i32, i32);
+    let mut active_images: HashMap<ActiveImgKey, u32> = HashMap::new();
+
+    for (frame_idx, &frame) in unique_frames.iter().enumerate() {
+        let frame_t = frame.t_ms;
+        let mut next_keys: HashSet<ActiveImgKey> =
+            HashSet::with_capacity(frame.image_placements.len());
+
+        for pl in &frame.image_placements {
+            let def_key = (
+                pl.image_key,
+                pl.src_x,
+                pl.src_y,
+                pl.src_w,
+                pl.src_h,
+                pl.width_px,
+                pl.height_px,
+            );
+            let def_id = if let Some(existing) = image_def_map.get(&def_key) {
+                existing.clone()
+            } else {
+                let Some(img) = frame.images.get(&pl.image_key) else {
+                    continue;
+                };
+                let png_base64 = crate::kitty::encode_rgba_crop_to_png_base64(
+                    img, pl.src_x, pl.src_y, pl.src_w, pl.src_h,
+                )?;
+                let id = format!("ki-{}", image_defs.len());
+                image_defs.push(SvgImageDef {
+                    id: id.clone(),
+                    width_px: pl.width_px,
+                    height_px: pl.height_px,
+                    png_base64,
+                });
+                image_def_map.insert(def_key, id.clone());
+                id
+            };
+
+            let abs_x = cfg.content_x as i32 + pl.x_px;
+            let abs_y = cfg.content_y as i32 + pl.y_px;
+            let active_key = (def_id, pl.layer, pl.z, abs_x, abs_y);
+            active_images.entry(active_key.clone()).or_insert(frame_t);
+            next_keys.insert(active_key);
+        }
+
+        // Flush any placement that disappeared or moved before this frame.
+        active_images.retain(|key, start_ms| {
+            if next_keys.contains(key) {
+                true
+            } else {
+                if *start_ms < frame_t {
+                    image_spans.push(SvgImageSpan {
+                        def_id: key.0.clone(),
+                        layer: key.1,
+                        z: key.2,
+                        x: key.3,
+                        y: key.4,
+                        start_ms: *start_ms,
+                        end_ms: frame_t,
+                    });
+                }
+                false
+            }
+        });
+
+        // On the final frame, flush all remaining active placements through `total_ms`.
+        if frame_idx + 1 == unique_frames.len() {
+            for (key, start_ms) in active_images.drain() {
+                image_spans.push(SvgImageSpan {
+                    def_id: key.0,
+                    layer: key.1,
+                    z: key.2,
+                    x: key.3,
+                    y: key.4,
+                    start_ms,
+                    end_ms: total_ms,
+                });
+            }
+        }
+    }
+    image_spans.sort_by(|a, b| {
+        (a.layer, a.z, a.start_ms, &a.def_id, a.x, a.y)
+            .cmp(&(b.layer, b.z, b.start_ms, &b.def_id, b.x, b.y))
+    });
+
     let doc = SvgDoc {
         canvas_w,
         canvas_h,
@@ -929,6 +1022,12 @@ fn render_from_frames_with_meta(
         } else {
             None
         },
+        viewport_rect: (
+            cfg.content_x,
+            cfg.content_y,
+            cols as u32 * cell_w,
+            rows as u32 * cell_h,
+        ),
         window_shadow: cfg.frame_style.window_shadow,
         window_bar_circles,
         master_timer_dur: total_s,
@@ -941,6 +1040,8 @@ fn render_from_frames_with_meta(
         text_elements,
         cursor_rects,
         mouse_spans,
+        image_defs,
+        image_spans,
         is_static: opts.is_screenshot,
         bar_h: cfg.bar_h,
         title_segments,

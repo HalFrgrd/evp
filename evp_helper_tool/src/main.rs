@@ -25,11 +25,13 @@ fn main() -> std::io::Result<()> {
         "key" => run_key_mode(),
         "mouse" => run_mouse_mode(),
         "mouse-pixels" => run_mouse_pixels_mode(),
+        "kitty-demo" => run_kitty_demo_mode(),
+        "kitty-test" => run_kitty_test_mode(),
         "stress-test-program" | "stress_test_program" => run_stress_test_program(),
         "grid" => run_grid_mode(),
         _ => {
             eprintln!(
-                "Usage: {} [key|mouse|mouse-pixels|stress-test-program|grid]",
+                "Usage: {} [key|mouse|mouse-pixels|kitty-demo|kitty-test|stress-test-program|grid]",
                 args[0]
             );
             std::process::exit(1);
@@ -432,4 +434,297 @@ fn run_grid_mode() -> std::io::Result<()> {
     execute!(out, cursor::Show)?;
     terminal::disable_raw_mode()?;
     Ok(())
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_kitty_rgba(
+    out: &mut std::io::Stdout,
+    id: u32,
+    width: u32,
+    height: u32,
+    cols: u32,
+    rows: u32,
+    z: i32,
+    rgba: &[u8],
+) -> std::io::Result<()> {
+    let encoded = base64_encode(rgba);
+    let bytes = encoded.as_bytes();
+    const CHUNK: usize = 4096;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let end = (offset + CHUNK).min(bytes.len());
+        let more = usize::from(end < bytes.len());
+        if offset == 0 {
+            write!(
+                out,
+                "\x1b_Ga=T,f=32,s={width},v={height},i={id},c={cols},r={rows},z={z},C=1,q=2,m={more};"
+            )?;
+        } else {
+            write!(out, "\x1b_Gm={more},q=2;")?;
+        }
+        out.write_all(&bytes[offset..end])?;
+        out.write_all(b"\x1b\\")?;
+        offset = end;
+    }
+    out.flush()
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)).round() as u8
+}
+
+/// Interactive/scriptable visual showcase of the Kitty graphics protocol:
+/// - `z=-1` (`BelowText`) translucent gradient header banner with bold text on top
+/// - `z=0` (`AboveText`) alpha-blended circular aurora emblem
+/// - Animated multi-frame waveform plot replacing in place cleanly
+fn run_kitty_demo_mode() -> std::io::Result<()> {
+    let mut out = stdout();
+    terminal::enable_raw_mode()?;
+    write!(out, "\x1b[2J\x1b[H\x1b[?25l")?;
+    out.flush()?;
+
+    // 1. BelowText (z=-1) translucent rounded gradient banner at row 2, col 4 (62x2 cells).
+    let bw = 310u32;
+    let bh = 46u32;
+    let mut banner = vec![0u8; (bw * bh * 4) as usize];
+    let rad = 12.0f32;
+    for y in 0..bh {
+        for x in 0..bw {
+            let tx = x as f32 / (bw - 1) as f32;
+            let ty = y as f32 / (bh - 1) as f32;
+            // Rounded-rect SDF for smooth anti-aliased corners.
+            let qx = (x as f32 - (bw as f32 - 1.0) * 0.5).abs() - (bw as f32 * 0.5 - rad);
+            let qy = (y as f32 - (bh as f32 - 1.0) * 0.5).abs() - (bh as f32 * 0.5 - rad);
+            let dist = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - rad;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            let alpha = (cov * 225.0).round() as u8;
+            let (r, g, b) = if tx < 0.5 {
+                let u = tx * 2.0;
+                (
+                    lerp_u8(54, 114, u),
+                    lerp_u8(64, 78, u),
+                    lerp_u8(128, 162, u),
+                )
+            } else {
+                let u = (tx - 0.5) * 2.0;
+                (
+                    lerp_u8(114, 168, u),
+                    lerp_u8(78, 72, u),
+                    lerp_u8(162, 134, u),
+                )
+            };
+            let sheen = ((1.0 - ty) * 18.0) as u8;
+            let off = ((y * bw + x) * 4) as usize;
+            banner[off] = r.saturating_add(sheen);
+            banner[off + 1] = g.saturating_add(sheen / 2);
+            banner[off + 2] = b.saturating_add(sheen / 2);
+            banner[off + 3] = alpha;
+        }
+    }
+    write!(out, "\x1b[2;4H")?;
+    send_kitty_rgba(&mut out, 1, bw, bh, 62, 2, -1, &banner)?;
+    // Text drawn ON TOP of the BelowText (z=-1) image!
+    write!(
+        out,
+        "\x1b[2;6H\x1b[1;38;2;255;255;255m✦ Kitty Graphics Protocol\x1b[0m   \x1b[38;2;226;218;250m(z=-1 banner behind text)"
+    )?;
+    write!(
+        out,
+        "\x1b[3;6H\x1b[38;2;218;224;248mNative RGBA32 & PNG rendering in GIF, 24-bit PNG & SVG\x1b[0m"
+    )?;
+    out.flush()?;
+    std::thread::sleep(Duration::from_millis(450));
+
+    // 2. AboveText (z=0) circular anti-aliased RGBA aurora emblem at row 5, col 5 (12x6 square!).
+    let ow = 144u32;
+    let oh = 144u32;
+    let mut orb = vec![0u8; (ow * oh * 4) as usize];
+    let cx = (ow as f32 - 1.0) * 0.5;
+    let cy = (oh as f32 - 1.0) * 0.5;
+    let r_outer = ow as f32 * 0.45;
+    for y in 0..oh {
+        for x in 0..ow {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = dx.hypot(dy);
+            let cov = (r_outer + 0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let nx = dx / r_outer;
+            let ny = dy / r_outer;
+            // Subtle 3D shading + vibrant cyan/violet/coral aurora swirl.
+            let wave = ((nx * 3.2 + ny * 2.1).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let light = (1.0 - ((nx + 0.35).hypot(ny + 0.35)) * 0.72).clamp(0.22, 1.0);
+            let r = (lerp_u8(56, 245, wave) as f32 * light) as u8;
+            let g = (lerp_u8(189, 130, (ny * 0.5 + 0.5).clamp(0.0, 1.0)) as f32 * light) as u8;
+            let b = (lerp_u8(248, 175, wave) as f32 * light) as u8;
+            // Crisp specular highlight ring near rim.
+            let ring = (1.0 - ((d - (r_outer - 3.5)).abs() / 2.2)).clamp(0.0, 1.0);
+            let off = ((y * ow + x) * 4) as usize;
+            orb[off] = r.saturating_add((ring * 70.0) as u8);
+            orb[off + 1] = g.saturating_add((ring * 70.0) as u8);
+            orb[off + 2] = b.saturating_add((ring * 80.0) as u8);
+            orb[off + 3] = (cov * 255.0).round() as u8;
+        }
+    }
+    write!(out, "\x1b[5;5H")?;
+    send_kitty_rgba(&mut out, 2, ow, oh, 12, 6, 0, &orb)?;
+    write!(out, "\x1b[11;4H\x1b[38;2;166;173;200mAlpha RGBA Orb\x1b[0m")?;
+    out.flush()?;
+    std::thread::sleep(Duration::from_millis(350));
+
+    // 3. Animated live spectral wave chart at row 5, col 21 (45x6 cells), updating in-place!
+    let cw = 320u32;
+    let ch = 132u32;
+    let mut chart = vec![0u8; (cw * ch * 4) as usize];
+    write!(
+        out,
+        "\x1b[11;27H\x1b[38;2;166;173;200mLive In-Place Kitty Frame Updates\x1b[0m"
+    )?;
+    write!(
+        out,
+        "\x1b[13;4H\x1b[38;2;166;227;161m✓\x1b[0m Direct RGBA & PNG (f=100)  \x1b[38;2;166;227;161m✓\x1b[0m Z-index layering  \x1b[38;2;166;227;161m✓\x1b[0m GIF, PNG & SVG"
+    )?;
+    out.flush()?;
+
+    for step in 0..5u32 {
+        let phase = step as f32 * 0.85;
+        for y in 0..ch {
+            for x in 0..cw {
+                let tx = x as f32 / (cw - 1) as f32;
+                let ty = y as f32 / (ch - 1) as f32;
+                let off = ((y * cw + x) * 4) as usize;
+                // Dark card background with subtle gridlines.
+                let mut r = 24u8;
+                let mut g = 24u8;
+                let mut b = 37u8;
+                if x % 32 == 0 || y % 26 == 0 {
+                    r = 49;
+                    g = 50;
+                    b = 68;
+                }
+                // Two smooth glowing sine waves with vertical area fill.
+                let y1 = 0.5 + 0.30 * (tx * 9.0 + phase).sin() * (tx * std::f32::consts::PI).sin();
+                let y2 = 0.5 + 0.24 * (tx * 6.5 - phase * 1.2).cos();
+                let d1 = (ty - y1).abs();
+                let d2 = (ty - y2).abs();
+                if ty > y1 && ty < 0.96 {
+                    let fill = (1.0 - (ty - y1) * 1.4).clamp(0.0, 1.0) * 0.35;
+                    r = lerp_u8(r, 137, fill);
+                    g = lerp_u8(g, 180, fill);
+                    b = lerp_u8(b, 250, fill);
+                }
+                if d1 < 0.028 {
+                    let glow = (1.0 - d1 / 0.028).clamp(0.0, 1.0);
+                    r = lerp_u8(r, 137, glow);
+                    g = lerp_u8(g, 220, glow);
+                    b = lerp_u8(b, 235, glow);
+                }
+                if d2 < 0.024 {
+                    let glow = (1.0 - d2 / 0.024).clamp(0.0, 1.0);
+                    r = lerp_u8(r, 245, glow);
+                    g = lerp_u8(g, 194, glow);
+                    b = lerp_u8(b, 231, glow);
+                }
+                // 1px border
+                if x == 0 || y == 0 || x + 1 == cw || y + 1 == ch {
+                    r = 88;
+                    g = 91;
+                    b = 112;
+                }
+                chart[off] = r;
+                chart[off + 1] = g;
+                chart[off + 2] = b;
+                chart[off + 3] = 255;
+            }
+        }
+        write!(out, "\x1b[5;21H")?;
+        send_kitty_rgba(&mut out, 3, cw, ch, 45, 6, 0, &chart)?;
+        std::thread::sleep(Duration::from_millis(260));
+    }
+
+    std::thread::sleep(Duration::from_millis(700));
+    write!(out, "\x1b[?25h")?;
+    out.flush()?;
+    terminal::disable_raw_mode()
+}
+
+/// Deterministic Kitty graphics fixture used by integration tests:
+/// - Places an opaque bright red AboveText (`z=0`) image at (col 2, row 1), 4x2 cells
+/// - Places a bright blue BelowText (`z=-1`) image at (col 2, row 4), 6x2 cells
+///   with bright white `"OVER"` text printed on top of it
+/// - Pressing `'c'` deletes all Kitty images (`a=d,d=a`); `'q'` exits.
+fn run_kitty_test_mode() -> std::io::Result<()> {
+    let mut out = stdout();
+    terminal::enable_raw_mode()?;
+    write!(out, "\x1b[2J\x1b[H\x1b[?25l")?;
+    out.flush()?;
+
+    // 4x4 pure red RGBA image at col 2, row 1 (1-based: row 2, col 3), AboveText (z=0).
+    let red_rgba = [250u8, 40, 20, 255].repeat(16);
+    write!(out, "\x1b[2;3H")?;
+    send_kitty_rgba(&mut out, 10, 4, 4, 4, 2, 0, &red_rgba)?;
+
+    // 4x4 pure blue RGBA image at col 2, row 4 (1-based: row 5, col 3), BelowText (z=-1).
+    let blue_rgba = [20u8, 120, 250, 255].repeat(16);
+    write!(out, "\x1b[5;3H")?;
+    send_kitty_rgba(&mut out, 11, 4, 4, 6, 2, -1, &blue_rgba)?;
+    write!(out, "\x1b[5;3H\x1b[1;38;2;255;255;255mOVER\x1b[0m")?;
+    out.flush()?;
+
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 16];
+    loop {
+        let n = stdin.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut quit = false;
+        for &b in &buf[..n] {
+            if b == b'c' {
+                write!(out, "\x1b_Ga=d,d=a,q=2;\x1b\\\x1b[2J\x1b[H")?;
+                out.flush()?;
+            } else if b == b'q' {
+                quit = true;
+                break;
+            }
+        }
+        if quit {
+            break;
+        }
+    }
+
+    write!(out, "\x1b[?25h")?;
+    out.flush()?;
+    terminal::disable_raw_mode()
 }

@@ -35,8 +35,9 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
     FrameStyle,
     keys::{KeyTranslator, MouseEncodeRequest, MouseTranslator},
+    kitty::{KittyCaptureState, configure_kitty_graphics, ensure_png_decoder_installed},
     pty::{Pty, PtyError, PtySize},
-    recording::{CellSnap, MouseState, RawFrame, style_flags},
+    recording::{CellSnap, MouseState, RawFrame, RecordedImage, style_flags},
     render_common::ViewportConfig,
     render_gif::measure_cell_px,
     script::{
@@ -108,9 +109,11 @@ pub(crate) fn init_terminal(
     pty_clone: Pty,
     theme: &crate::Theme,
 ) -> Result<(Terminal<'static>, TerminalStateTracker)> {
+    ensure_png_decoder_installed();
     let mut terminal = Terminal::new(cols, rows)?;
     terminal.set_scrollback_max_lines(1000)?;
     terminal.resize(cols, rows, cell_width_px, cell_height_px)?;
+    configure_kitty_graphics(&mut terminal);
     terminal
         .register_effects(TerminalEffectHandler::new(
             pty_clone,
@@ -345,6 +348,7 @@ pub fn run_with_raw_frame_consumers(
     let mut render_state = RenderState::new()?;
     let mut row_it = RowIterator::new()?;
     let mut cell_it = CellIterator::new()?;
+    let mut kitty_capture = KittyCaptureState::new()?;
 
     let start = Instant::now();
     let mut next_frame_at = Duration::ZERO;
@@ -481,10 +485,13 @@ pub fn run_with_raw_frame_consumers(
                         &mut render_state,
                         &mut row_it,
                         &mut cell_it,
+                        &mut kitty_capture,
                         &mut terminal,
                         recorded_at,
                         opts.cols,
                         opts.rows,
+                        opts.cell_width_px,
+                        opts.cell_height_px,
                         script.settings.cursor_blink,
                         &mut last_cursor_moved_at,
                         &mut prev_cursor_pos,
@@ -1396,6 +1403,22 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
         Ok(())
     } else if ext.eq_ignore_ascii_case("json") {
         let cfg = derive_options(&script.settings);
+        let mut images = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for pl in &frame.image_placements {
+            if seen.insert(pl.image_key)
+                && let Some(img) = frame.images.get(&pl.image_key)
+                && let Ok(png_base64) =
+                    crate::kitty::encode_rgba_crop_to_png_base64(img, 0, 0, img.width, img.height)
+            {
+                images.push(RecordedImage {
+                    key: pl.image_key,
+                    width: img.width,
+                    height: img.height,
+                    png_base64,
+                });
+            }
+        }
         let rec = crate::recording::Recording {
             cols: frame.cols,
             rows: frame.rows,
@@ -1410,6 +1433,7 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
             render_settings: Some(crate::recording::RecordingRenderSettings::from_settings(
                 &script.settings,
             )),
+            images,
             frames: vec![crate::recording::Frame::Key {
                 t_ms: 0,
                 cursor: frame.cursor,
@@ -1419,6 +1443,7 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
                 cursor_accent: frame.cursor_accent,
                 mouse_cursor: frame.mouse_cursor,
                 title: frame.title.clone(),
+                image_placements: frame.image_placements.clone(),
                 cells: frame.cells.clone(),
             }],
         };
@@ -1544,16 +1569,24 @@ pub fn capture<'a>(
     render_state: &mut RenderState<'a>,
     row_it: &mut RowIterator<'a>,
     cell_it: &mut CellIterator<'a>,
+    kitty_capture: &mut KittyCaptureState<'a>,
     terminal: &mut Terminal<'a>,
     at: Duration,
     cols: u16,
     rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
     cursor_blink: bool,
     last_cursor_moved_at: &mut Option<Duration>,
     prev_cursor_pos: &mut Option<(u16, u16)>,
     cursor_accent: Option<[u8; 3]>,
 ) -> Result<(RawFrame, Option<(u16, u16)>)> {
+    if let Ok(mut graphics) = terminal.kitty_graphics() {
+        let _ = graphics.tick_animation(at.as_millis() as u64);
+    }
     let snap = render_state.update(terminal)?;
+    let (image_placements, images) =
+        kitty_capture.capture_placements(terminal, &snap, cell_width_px, cell_height_px)?;
     let colors = snap.colors()?;
     let default_fg = rgb_to_arr(colors.foreground);
     let default_bg = rgb_to_arr(colors.background);
@@ -1671,6 +1704,8 @@ pub fn capture<'a>(
             cursor_accent,
             mouse_cursor: None,
             title,
+            image_placements,
+            images,
         },
         raw_cursor_pos,
     ))
@@ -1982,6 +2017,7 @@ mod tests {
 
     #[test]
     fn emits_warning_for_kitty_dependent_keys_when_kitty_disabled() {
+        crate::kitty::ensure_png_decoder_installed();
         let mut terminal = Terminal::new(80, 24).expect("terminal");
         terminal.set_scrollback_max_lines(100).expect("scrollback");
 
@@ -2108,6 +2144,7 @@ mod tests {
 
     #[test]
     fn terminal_answers_xtwinops_pixel_size_queries() {
+        crate::kitty::ensure_png_decoder_installed();
         let mut terminal = Terminal::new(80, 24).expect("terminal");
         terminal.resize(80, 24, 14, 30).expect("resize");
 

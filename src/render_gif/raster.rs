@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     font::FontSet,
-    recording::{CellSnap, RawFrame, style_flags},
+    recording::{CellSnap, ImageData, ImageLayer, ImagePlacement, RawFrame, style_flags},
     render_common::{ViewportConfig, is_box_drawing, is_braille},
 };
 
@@ -17,7 +17,7 @@ use super::{
         draw_window_bar_idx, draw_window_rim_idx, draw_window_shadow_idx, inside_rounded_rect,
         margin_pixel_idx, mask_outside_rounded_rect_idx,
     },
-    palette::{PaletteLookup, dim_color},
+    palette::{PaletteLookup, blend_rgb, dim_color},
 };
 
 const MOUSE_POINTER_WIDTH: u32 = 12;
@@ -429,6 +429,70 @@ pub(super) fn rasterize_raw_frame_idx(
                 }
             }
 
+            // Mark cells intersecting changed/moved/removed Kitty image placements dirty.
+            let images_changed = prev.image_placements != curr.image_placements;
+            if images_changed {
+                let mark_placements = |placements: &[ImagePlacement], dirty: &mut [bool]| {
+                    for pl in placements {
+                        let c0 = (pl.x_px.max(0) as u32 / cell_w) as usize;
+                        let c1 = (pl.x_px.saturating_add(pl.width_px as i32).max(0) as u32)
+                            .div_ceil(cell_w)
+                            .min(cols as u32) as usize;
+                        let r0 = (pl.y_px.max(0) as u32 / cell_h) as usize;
+                        let r1 = (pl.y_px.saturating_add(pl.height_px as i32).max(0) as u32)
+                            .div_ceil(cell_h)
+                            .min(rows as u32) as usize;
+                        for row in r0..r1 {
+                            for col in c0..c1 {
+                                let idx = row * cols + col;
+                                if idx < curr_len {
+                                    dirty[idx] = true;
+                                }
+                            }
+                        }
+                    }
+                };
+                mark_placements(&prev.image_placements, dirty);
+                mark_placements(&curr.image_placements, dirty);
+            }
+
+            // If a cell overlapped by a BelowBackground/BelowText image is dirty,
+            // mark the image's full cell footprint dirty so re-blitting the image
+            // cleanly repaints all text/backgrounds stacked above it.
+            for pl in &curr.image_placements {
+                if pl.layer == ImageLayer::AboveText {
+                    continue;
+                }
+                let c0 = (pl.x_px.max(0) as u32 / cell_w) as usize;
+                let c1 = (pl.x_px.saturating_add(pl.width_px as i32).max(0) as u32)
+                    .div_ceil(cell_w)
+                    .min(cols as u32) as usize;
+                let r0 = (pl.y_px.max(0) as u32 / cell_h) as usize;
+                let r1 = (pl.y_px.saturating_add(pl.height_px as i32).max(0) as u32)
+                    .div_ceil(cell_h)
+                    .min(rows as u32) as usize;
+                let mut any_dirty = false;
+                'scan: for row in r0..r1 {
+                    for col in c0..c1 {
+                        let idx = row * cols + col;
+                        if idx < curr_len && dirty[idx] {
+                            any_dirty = true;
+                            break 'scan;
+                        }
+                    }
+                }
+                if any_dirty {
+                    for row in r0..r1 {
+                        for col in c0..c1 {
+                            let idx = row * cols + col;
+                            if idx < curr_len {
+                                dirty[idx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Wide glyphs at `col` spill into `col + 1`; keep wide pairs dirty together
             // so redrawing `col + 1` re-rasters the wide glyph at `col` as well.
             for row in 0..rows {
@@ -478,12 +542,76 @@ pub(super) fn rasterize_raw_frame_idx(
         scaled_ref.ascent() - scaled_ref.descent()
     };
 
-    // Pass 1: paint dirty cell backgrounds so adjacent cell backgrounds never
-    // overwrite the right half of wide characters or overhanging ascenders/descenders.
+    // Determine which Kitty placements need blitting on this frame (zero work
+    // on frames without images).
+    let images_changed = prev.is_none_or(|p| p.image_placements != curr.image_placements);
+    let placement_needs_blit = |pl: &ImagePlacement| -> bool {
+        if images_changed {
+            return true;
+        }
+        let c0 = (pl.x_px.max(0) as u32 / cell_w) as usize;
+        let c1 = (pl.x_px.saturating_add(pl.width_px as i32).max(0) as u32)
+            .div_ceil(cell_w)
+            .min(cols as u32) as usize;
+        let r0 = (pl.y_px.max(0) as u32 / cell_h) as usize;
+        let r1 = (pl.y_px.saturating_add(pl.height_px as i32).max(0) as u32)
+            .div_ceil(cell_h)
+            .min(rows as u32) as usize;
+        for row in r0..r1 {
+            for col in c0..c1 {
+                let idx = row * cols + col;
+                if idx < dirty.len() && dirty[idx] {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let has_below_bg = curr
+        .image_placements
+        .iter()
+        .any(|p| p.layer == ImageLayer::BelowBackground);
+    let has_below_text = curr
+        .image_placements
+        .iter()
+        .any(|p| p.layer == ImageLayer::BelowText);
+    let has_above_text = curr
+        .image_placements
+        .iter()
+        .any(|p| p.layer == ImageLayer::AboveText);
+
+    // Pass 0 + Pass 1: paint dirty cell backgrounds (with BelowBackground Kitty
+    // images sandwiched between default terminal background and explicit cell bg).
     let mut cell_min_col = usize::MAX;
     let mut cell_max_col = 0usize;
     let mut cell_min_row = usize::MAX;
     let mut cell_max_row = 0usize;
+
+    if has_below_bg {
+        for row in 0..rows {
+            let row_off = row * cols;
+            let y = cfg.content_y + row as u32 * cell_h;
+            for col in 0..cols {
+                let idx = row_off + col;
+                if idx >= curr.cells.len() || !dirty[idx] {
+                    continue;
+                }
+                let x = cfg.content_x + col as u32 * cell_w;
+                fill_rect_idx(buf, cfg.canvas_w, x, y, cell_w, cell_h, default_bg_idx);
+            }
+        }
+        draw_kitty_images_layer_idx(
+            buf,
+            prev_buf,
+            curr,
+            cfg,
+            palette_lookup,
+            ImageLayer::BelowBackground,
+            &placement_needs_blit,
+            &mut dirty_rect,
+        );
+    }
 
     for row in 0..rows {
         let row_off = row * cols;
@@ -507,9 +635,28 @@ pub(super) fn rasterize_raw_frame_idx(
             }
             let x = cfg.content_x + col as u32 * cell_w;
             let (_, bg) = resolve_cell_colors(col, row, &curr.cells[idx]);
+            if has_below_bg
+                && bg == curr.default_bg
+                && curr.cursor != Some((col as u16, row as u16))
+            {
+                continue;
+            }
             let bg_idx = palette_lookup.find(bg);
             fill_rect_idx(buf, cfg.canvas_w, x, y, cell_w, cell_h, bg_idx);
         }
+    }
+
+    if has_below_text {
+        draw_kitty_images_layer_idx(
+            buf,
+            prev_buf,
+            curr,
+            cfg,
+            palette_lookup,
+            ImageLayer::BelowText,
+            &placement_needs_blit,
+            &mut dirty_rect,
+        );
     }
 
     if cell_min_col <= cell_max_col {
@@ -779,6 +926,19 @@ pub(super) fn rasterize_raw_frame_idx(
         }
     }
 
+    if has_above_text {
+        draw_kitty_images_layer_idx(
+            buf,
+            prev_buf,
+            curr,
+            cfg,
+            palette_lookup,
+            ImageLayer::AboveText,
+            &placement_needs_blit,
+            &mut dirty_rect,
+        );
+    }
+
     if let Some((m_col, m_row, m_state)) = curr.mouse_cursor {
         use crate::recording::MouseState;
         let cx = (cfg.content_x as f32 + m_col * cell_w as f32 + cell_w as f32 / 2.0) as i32;
@@ -861,6 +1021,208 @@ pub(super) fn rasterize_raw_frame_idx(
     }
 
     dirty_rect
+}
+
+/// Sample one RGBA pixel from `img` for destination offset `(local_x, local_y)`
+/// inside `pl`, using direct lookup at 1:1 scale and premultiplied bilinear
+/// filtering when scaling.
+pub(super) fn sample_kitty_image_rgba(
+    img: &ImageData,
+    pl: &ImagePlacement,
+    local_x: i32,
+    local_y: i32,
+) -> [u8; 4] {
+    if img.width == 0 || img.height == 0 || pl.src_w == 0 || pl.src_h == 0 {
+        return [0, 0, 0, 0];
+    }
+    let max_x = img.width.saturating_sub(1);
+    let max_y = img.height.saturating_sub(1);
+    let src_x_end = pl
+        .src_x
+        .saturating_add(pl.src_w)
+        .saturating_sub(1)
+        .min(max_x);
+    let src_y_end = pl
+        .src_y
+        .saturating_add(pl.src_h)
+        .saturating_sub(1)
+        .min(max_y);
+
+    let read_px = |x: u32, y: u32| -> [u8; 4] {
+        let off = (y as usize * img.width as usize + x as usize) * 4;
+        if off + 3 < img.rgba.len() {
+            [
+                img.rgba[off],
+                img.rgba[off + 1],
+                img.rgba[off + 2],
+                img.rgba[off + 3],
+            ]
+        } else {
+            [0, 0, 0, 0]
+        }
+    };
+
+    if pl.src_w == pl.width_px && pl.src_h == pl.height_px {
+        let sx = pl
+            .src_x
+            .saturating_add(local_x.max(0) as u32)
+            .min(src_x_end);
+        let sy = pl
+            .src_y
+            .saturating_add(local_y.max(0) as u32)
+            .min(src_y_end);
+        return read_px(sx, sy);
+    }
+
+    let fx = (pl.src_x as f32
+        + ((local_x as f32 + 0.5) * pl.src_w as f32 / pl.width_px.max(1) as f32)
+        - 0.5)
+        .clamp(pl.src_x as f32, src_x_end as f32);
+    let fy = (pl.src_y as f32
+        + ((local_y as f32 + 0.5) * pl.src_h as f32 / pl.height_px.max(1) as f32)
+        - 0.5)
+        .clamp(pl.src_y as f32, src_y_end as f32);
+
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(src_x_end);
+    let y1 = (y0 + 1).min(src_y_end);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let c00 = read_px(x0, y0);
+    let c10 = read_px(x1, y0);
+    let c01 = read_px(x0, y1);
+    let c11 = read_px(x1, y1);
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let a00 = c00[3] as f32 * w00;
+    let a10 = c10[3] as f32 * w10;
+    let a01 = c01[3] as f32 * w01;
+    let a11 = c11[3] as f32 * w11;
+    let a_sum = a00 + a10 + a01 + a11;
+    if a_sum <= 0.5 {
+        return [0, 0, 0, 0];
+    }
+
+    let r = (c00[0] as f32 * a00 + c10[0] as f32 * a10 + c01[0] as f32 * a01 + c11[0] as f32 * a11)
+        / a_sum;
+    let g = (c00[1] as f32 * a00 + c10[1] as f32 * a10 + c01[1] as f32 * a01 + c11[1] as f32 * a11)
+        / a_sum;
+    let b = (c00[2] as f32 * a00 + c10[2] as f32 * a10 + c01[2] as f32 * a01 + c11[2] as f32 * a11)
+        / a_sum;
+
+    [
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+        a_sum.round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_kitty_images_layer_idx(
+    buf: &mut [u8],
+    prev_buf: Option<&[u8]>,
+    curr: &RawFrame,
+    cfg: ViewportConfig,
+    palette_lookup: &mut PaletteLookup,
+    layer: ImageLayer,
+    needs_blit: &impl Fn(&ImagePlacement) -> bool,
+    dirty_rect: &mut Option<PixelRect>,
+) {
+    let cell_w = cfg.cell_width_px.max(1);
+    let cell_h = cfg.cell_height_px.max(1);
+    let vp_x0 = cfg.content_x as i32;
+    let vp_y0 = cfg.content_y as i32;
+    let vp_x1 = (cfg.content_x + curr.cols as u32 * cell_w).min(cfg.canvas_w) as i32;
+    let vp_y1 = (cfg.content_y + curr.rows as u32 * cell_h).min(cfg.canvas_h) as i32;
+
+    for pl in &curr.image_placements {
+        if pl.layer != layer || !needs_blit(pl) {
+            continue;
+        }
+        let Some(img) = curr.images.get(&pl.image_key) else {
+            continue;
+        };
+
+        let dst_x0 = vp_x0.saturating_add(pl.x_px);
+        let dst_y0 = vp_y0.saturating_add(pl.y_px);
+        let dst_x1 = dst_x0.saturating_add(pl.width_px as i32);
+        let dst_y1 = dst_y0.saturating_add(pl.height_px as i32);
+
+        let clip_x0 = dst_x0.max(vp_x0).max(0);
+        let clip_y0 = dst_y0.max(vp_y0).max(0);
+        let clip_x1 = dst_x1.min(vp_x1).min(cfg.canvas_w as i32);
+        let clip_y1 = dst_y1.min(vp_y1).min(cfg.canvas_h as i32);
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            continue;
+        }
+
+        PixelRect::union_into(
+            dirty_rect,
+            clip_x0 as u32,
+            clip_y0 as u32,
+            (clip_x1 - clip_x0) as u32,
+            (clip_y1 - clip_y0) as u32,
+            cfg.canvas_w,
+            cfg.canvas_h,
+        );
+
+        // 4x4 Bayer ordered dither matrix normalized to [-15, +15] so smooth
+        // 24-bit Kitty image gradients quantize cleanly into the 256-color GIF
+        // palette without temporal shimmer between delta frames.
+        const BAYER4: [[i16; 4]; 4] = [
+            [-15, 1, -11, 5],
+            [9, -7, 13, -3],
+            [-9, 7, -13, 3],
+            [15, -1, 11, -5],
+        ];
+        let dither = |rgb: [u8; 3], px: i32, py: i32| -> [u8; 3] {
+            let delta = BAYER4[(py & 3) as usize][(px & 3) as usize];
+            [
+                (rgb[0] as i16 + delta).clamp(0, 255) as u8,
+                (rgb[1] as i16 + delta).clamp(0, 255) as u8,
+                (rgb[2] as i16 + delta).clamp(0, 255) as u8,
+            ]
+        };
+
+        for py in clip_y0..clip_y1 {
+            let local_y = py - dst_y0;
+            let row_off = py as usize * cfg.canvas_w as usize;
+            for px in clip_x0..clip_x1 {
+                let local_x = px - dst_x0;
+                let [r, g, b, a] = sample_kitty_image_rgba(img, pl, local_x, local_y);
+                if a == 0 {
+                    continue;
+                }
+                let dst_idx = row_off + px as usize;
+                let final_rgb = if a == 255 {
+                    [r, g, b]
+                } else {
+                    let existing = buf[dst_idx];
+                    let bg_rgb = if existing != TRANSPARENT_COLOR_INDEX {
+                        palette_lookup.palette[existing as usize]
+                    } else if let Some(prev) = prev_buf {
+                        let p = prev[dst_idx];
+                        if p != TRANSPARENT_COLOR_INDEX {
+                            palette_lookup.palette[p as usize]
+                        } else {
+                            curr.default_bg
+                        }
+                    } else {
+                        curr.default_bg
+                    };
+                    blend_rgb([r, g, b], bg_rgb, a as f32 / 255.0)
+                };
+                buf[dst_idx] = palette_lookup.find(dither(final_rgb, px, py));
+            }
+        }
+    }
 }
 
 const CURSOR_BITMAP: [u8; MOUSE_POINTER_WIDTH as usize * MOUSE_POINTER_HEIGHT as usize] = [

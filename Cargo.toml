@@ -10,7 +10,14 @@ name = "evp"
 version = "0.20.0"
 edition = "2024"
 license = "MIT"
+description = "Record terminal sessions from VHS-style .tape scripts into GIFs or SVGs"
+repository = "https://github.com/HalFrgrd/evp"
 build = "build.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [lib]
 name = "evp"

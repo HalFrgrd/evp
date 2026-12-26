@@ -121,6 +121,7 @@ fn base_recording(cols: u16, rows: u16, frame_style: FrameStyle, frames: Vec<Fra
         letter_spacing: 1.0,
         frame_style,
         render_settings: None,
+        images: Vec::new(),
         frames,
     }
 }
@@ -169,6 +170,7 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f0.clone(),
             },
             Frame::Key {
@@ -180,6 +182,7 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f1.clone(),
             },
             // Visually identical duplicate frame — must be skipped and folded into delay.
@@ -192,6 +195,7 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f1,
             },
             // Clear '!' back to blank — final composited image must match frame 0 exactly.
@@ -204,6 +208,7 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f0,
             },
         ],
@@ -273,6 +278,7 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: cells.clone(),
             },
             // Drag ripple overlapping window bar, rounded corner, padding, margin, and text!
@@ -285,6 +291,7 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
                 cursor_accent: None,
                 mouse_cursor: Some((1.0, 0.5, MouseState::Dragging)),
                 title: None,
+                image_placements: Vec::new(),
                 cells: cells.clone(),
             },
             // Move pointer to middle of screen.
@@ -297,6 +304,7 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
                 cursor_accent: None,
                 mouse_cursor: Some((12.0, 3.0, MouseState::Clicking)),
                 title: None,
+                image_placements: Vec::new(),
                 cells: cells.clone(),
             },
             // Hide mouse completely: canvas must return to frame 0 cleanly.
@@ -309,6 +317,7 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells,
             },
         ],
@@ -412,6 +421,7 @@ fn gif_wide_char_overwrite_and_clear_leaves_no_slivers() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f0,
             },
             Frame::Key {
@@ -423,6 +433,7 @@ fn gif_wide_char_overwrite_and_clear_leaves_no_slivers() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f1,
             },
         ],
@@ -483,6 +494,7 @@ fn gif_window_shadow_and_rings_invariants() {
             cursor_accent: None,
             mouse_cursor: None,
             title: None,
+            image_placements: Vec::new(),
             cells,
         }],
     );

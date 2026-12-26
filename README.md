@@ -35,6 +35,8 @@ evp extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
 - Supports [Kitty extended keycodes](https://sw.kovidgoyal.net/kitty/keyboard-protocol/). e.g:
     - `Ctrl+Shift+Alt+Left`
     - `Command+Alt+PageUp`
+- Supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (RGB, RGBA, and PNG payloads, z-index layering above/below text, and live frame updates — rendered to GIF, 24-bit PNG screenshots, and lossless SVG):
+    ![Kitty Graphics Demo](https://github.com/HalFrgrd/evp/releases/download/assets/kitty_graphics.gif)
 - Specify full shell path with arguments. e.g.:
     - `Set Shell bash --init-file test.rc`
     - `Set Shell yazi` you can specify any program, not just a shell!
@@ -56,6 +58,13 @@ evp extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
 curl -sSfL https://github.com/HalFrgrd/evp/releases/latest/download/install.sh | sh
 ```
 
+### Cargo (`cargo-binstall`)
+
+Install a prebuilt release binary without compiling:
+```bash
+cargo binstall evp
+```
+
 ### Nix
 
 With Nix flakes enabled:
@@ -65,6 +74,10 @@ nix run github:HalFrgrd/evp -- --version
 
 # Or build from a local checkout
 nix build
+
+# Verify flake evaluation and format Nix files
+nix flake check --no-build
+nix fmt
 
 # Enter a development shell with Rust 1.100+ and libghostty-vt pre-staged
 nix develop
@@ -110,7 +123,7 @@ For internals on the PTY runner, streaming renderers, and `evp record`, see [Arc
 
 ## Technology
 evp runs a shell inside an embedded [libghostty](https://ghostty.org) terminal.
-This allows us to support advanced terminal features in a headless environment such as: complex key combinations; key press and key release events; mouse input support; legacy escape codes; Kitty image protocol (coming soon!).
+This allows us to support advanced terminal features in a headless environment such as: complex key combinations; key press and key release events; pixel-accurate mouse input (`DECSET 1016` / SGR-Pixels); legacy escape codes; and the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 
 The SVG animations use [SMIL](https://developer.mozilla.org/en-US/docs/Web/SVG/Guides/SVG_animation_with_SMIL).
 Fonts are embedded into the SVG using [this method](https://stackoverflow.com/questions/79680618/how-to-embed-a-font-inside-a-svg-file).

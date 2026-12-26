@@ -97,6 +97,7 @@ target "example" {
       "floating_window",
       "hello",
       "keys",
+      "kitty_graphics",
       "margin",
       "mouse",
       "mouse_small",

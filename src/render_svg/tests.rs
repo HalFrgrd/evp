@@ -41,6 +41,7 @@ fn synth_recording() -> Recording {
             ..FrameStyle::default()
         },
         render_settings: None,
+        images: Vec::new(),
         frames: vec![Frame::Key {
             t_ms: 0,
             cursor: Some((2, 0)),
@@ -50,6 +51,7 @@ fn synth_recording() -> Recording {
             cursor_accent: None,
             mouse_cursor: None,
             title: None,
+            image_placements: Vec::new(),
             cells,
         }],
     }
@@ -1068,6 +1070,7 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
             ..FrameStyle::default()
         },
         render_settings: None,
+        images: Vec::new(),
         frames: vec![
             Frame::Key {
                 t_ms: 0,
@@ -1078,6 +1081,7 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f0.clone(),
             },
             Frame::Key {
@@ -1089,6 +1093,7 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f1,
             },
             Frame::Key {
@@ -1100,6 +1105,7 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
                 cursor_accent: None,
                 mouse_cursor: None,
                 title: None,
+                image_placements: Vec::new(),
                 cells: f0,
             },
         ],

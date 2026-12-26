@@ -292,6 +292,71 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         rgb_buf[i * 3 + 1] = color[1];
         rgb_buf[i * 3 + 2] = color[2];
     }
+
+    // For PNG screenshots with no overlapping mouse pointer, composite AboveText
+    // Kitty images directly in full 24-bit RGB so screenshots avoid 256-color quantization.
+    if frame.mouse_cursor.is_none()
+        && frame
+            .image_placements
+            .iter()
+            .any(|p| p.layer == crate::recording::ImageLayer::AboveText)
+    {
+        let vp_x0 = cfg.content_x as i32;
+        let vp_y0 = cfg.content_y as i32;
+        let vp_x1 = (cfg.content_x + frame.cols as u32 * cell_w).min(cfg.canvas_w) as i32;
+        let vp_y1 = (cfg.content_y + frame.rows as u32 * cell_h).min(cfg.canvas_h) as i32;
+        let radius = cfg
+            .frame_style
+            .border_radius_px
+            .min(cfg.frame_w / 2)
+            .min(cfg.frame_h / 2) as i64;
+        for pl in &frame.image_placements {
+            if pl.layer != crate::recording::ImageLayer::AboveText {
+                continue;
+            }
+            let Some(img) = frame.images.get(&pl.image_key) else {
+                continue;
+            };
+            let dst_x0 = vp_x0.saturating_add(pl.x_px);
+            let dst_y0 = vp_y0.saturating_add(pl.y_px);
+            let clip_x0 = dst_x0.max(vp_x0).max(0);
+            let clip_y0 = dst_y0.max(vp_y0).max(0);
+            let clip_x1 = dst_x0
+                .saturating_add(pl.width_px as i32)
+                .min(vp_x1)
+                .min(cfg.canvas_w as i32);
+            let clip_y1 = dst_y0
+                .saturating_add(pl.height_px as i32)
+                .min(vp_y1)
+                .min(cfg.canvas_h as i32);
+            for py in clip_y0..clip_y1 {
+                for px in clip_x0..clip_x1 {
+                    if radius > 0 && !chrome::inside_rounded_rect(px as u32, py as u32, cfg, radius)
+                    {
+                        continue;
+                    }
+                    let [r, g, b, a] =
+                        raster::sample_kitty_image_rgba(img, pl, px - dst_x0, py - dst_y0);
+                    if a == 0 {
+                        continue;
+                    }
+                    let off = (py as usize * cfg.canvas_w as usize + px as usize) * 3;
+                    if a == 255 {
+                        rgb_buf[off] = r;
+                        rgb_buf[off + 1] = g;
+                        rgb_buf[off + 2] = b;
+                    } else {
+                        let bg = [rgb_buf[off], rgb_buf[off + 1], rgb_buf[off + 2]];
+                        let blended = palette::blend_rgb([r, g, b], bg, a as f32 / 255.0);
+                        rgb_buf[off] = blended[0];
+                        rgb_buf[off + 1] = blended[1];
+                        rgb_buf[off + 2] = blended[2];
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating parent directory for {}", out.display()))?;

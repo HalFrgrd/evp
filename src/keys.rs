@@ -300,6 +300,7 @@ mod tests {
     use super::*;
 
     fn test_terminal(vt_init: &[u8]) -> Terminal<'static> {
+        crate::kitty::ensure_png_decoder_installed();
         let mut term = Terminal::new(80, 24).expect("terminal");
         term.resize(80, 24, 10, 20).expect("resize");
         term.vt_write(vt_init);
