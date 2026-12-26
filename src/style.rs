@@ -24,7 +24,8 @@ const DEFAULT_BRIGHT_WHITE: &str = "#e6e6e6";
 const DEFAULT_WINDOW_BAR_SIZE_PX: u32 = 30;
 pub const WINDOW_BAR_DOT_RADIUS_DIVISOR: u32 = 5;
 pub const WINDOW_BAR_DOT_MIN_RADIUS: u32 = 5;
-pub const WINDOW_BAR_DOT_MIN_GAP: u32 = 6;
+pub const WINDOW_BAR_DOT_MIN_GAP: u32 = 8;
+pub const WINDOW_BAR_COLORS: [[u8; 3]; 3] = [[255, 95, 86], [255, 189, 46], [39, 201, 63]];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Theme {
@@ -377,8 +378,15 @@ pub fn rgb_hex(color: [u8; 3]) -> String {
 
 pub fn window_bar_dot_metrics(bar_h: u32) -> (u32, u32) {
     let radius = (bar_h / WINDOW_BAR_DOT_RADIUS_DIVISOR).max(WINDOW_BAR_DOT_MIN_RADIUS);
-    let gap = radius.max(WINDOW_BAR_DOT_MIN_GAP);
+    let gap = ((radius * 4) / 3).max(WINDOW_BAR_DOT_MIN_GAP);
     (radius, gap)
+}
+
+pub fn window_bar_dot_inset(bar_h: u32, radius: u32, border_radius_px: u32) -> u32 {
+    (bar_h / 2)
+        .saturating_sub(radius)
+        .max(12)
+        .max(border_radius_px)
 }
 
 #[cfg(test)]

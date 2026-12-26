@@ -59,7 +59,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
     recording::{RawFrame, Recording, style_flags},
     render_common::{RAW_FRAME_CONSUMER_CHANNEL_CAPACITY, ViewportConfig},
-    style::{rgb_hex, window_bar_dot_metrics},
+    style::{WINDOW_BAR_COLORS, rgb_hex, window_bar_dot_inset, window_bar_dot_metrics},
 };
 
 fn generate_style_block(frames: &[RawFrame], opts: &SvgOptions) -> Result<String> {
@@ -3174,21 +3174,19 @@ fn render_from_frames(
     if cfg.frame_style.window_bar.enabled() {
         let style = cfg.frame_style.window_bar;
         let (radius, gap) = window_bar_dot_metrics(cfg.bar_h);
+        let inset = window_bar_dot_inset(cfg.bar_h, radius, cfg.frame_style.border_radius_px);
         let dots_w = radius * 2 * 3 + gap * 2;
         let start_x = if style.align_right() {
-            cfg.frame_x + cfg.frame_w.saturating_sub(dots_w + gap)
+            cfg.frame_x + cfg.frame_w.saturating_sub(dots_w + inset)
         } else {
-            cfg.frame_x + gap
+            cfg.frame_x + inset
         };
         let is_rings = matches!(
             style,
             crate::style::WindowBarStyle::Rings | crate::style::WindowBarStyle::RingsRight
         );
         let cy = cfg.frame_y + cfg.bar_h / 2;
-        for (idx, color) in [[255, 95, 86], [255, 189, 46], [39, 201, 63]]
-            .iter()
-            .enumerate()
-        {
+        for (idx, color) in WINDOW_BAR_COLORS.iter().enumerate() {
             let cx = start_x + idx as u32 * (radius * 2 + gap) + radius;
             window_bar_circles.push(WindowBarCircle {
                 cx,

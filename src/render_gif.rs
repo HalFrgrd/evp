@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 use crate::{
     recording::{CellSnap, RawFrame, Recording, style_flags},
     render_common::{RAW_FRAME_CONSUMER_CHANNEL_CAPACITY, RenderOptions, ViewportConfig},
-    style::{WindowBarStyle, window_bar_dot_metrics},
+    style::{WINDOW_BAR_COLORS, WindowBarStyle, window_bar_dot_inset, window_bar_dot_metrics},
 };
 
 const TRANSPARENT_COLOR_INDEX: u8 = 255;
@@ -253,6 +253,7 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         opts.theme.background_rgb()?,
         opts.theme.foreground_rgb()?,
         opts.frame_style.margin_fill,
+        opts.frame_style.window_bar,
     );
     let title_font_set = if let Some(ref path) = opts.window_bar_font_family {
         load_font_family(Some(path))
@@ -315,7 +316,13 @@ fn run_gif_stream_worker(
     let base16 = theme.palette_rgb()?;
     let bg = theme.background_rgb()?;
     let fg = theme.foreground_rgb()?;
-    let palette = generate_256_palette(base16, bg, fg, cfg.frame_style.margin_fill);
+    let palette = generate_256_palette(
+        base16,
+        bg,
+        fg,
+        cfg.frame_style.margin_fill,
+        cfg.frame_style.window_bar,
+    );
 
     let mut flattened_palette = [0u8; 768];
     for (i, rgb) in palette.iter().enumerate() {
@@ -673,7 +680,7 @@ fn rasterize_raw_frame_idx(
             cfg.bar_h,
             default_bg_idx,
         );
-        draw_window_bar_idx(buf, cfg.canvas_w, cfg, palette);
+        draw_window_bar_idx(buf, prev_buf, cfg, palette, curr.default_bg);
         if let Some(t) = title
             && !t.is_empty()
         {
@@ -1250,71 +1257,92 @@ fn draw_circle_idx(
     }
 }
 
-fn draw_window_bar_idx(buf: &mut [u8], w: u32, cfg: ViewportConfig, palette: &[[u8; 3]; 256]) {
+fn draw_window_bar_idx(
+    buf: &mut [u8],
+    prev_buf: Option<&[u8]>,
+    cfg: ViewportConfig,
+    palette: &[[u8; 3]; 256],
+    default_bg: [u8; 3],
+) {
     let bar_h = cfg.bar_h;
     let (radius, gap) = window_bar_dot_metrics(bar_h);
+    let inset = window_bar_dot_inset(bar_h, radius, cfg.frame_style.border_radius_px);
     let dots_w = radius * 2 * 3 + gap * 2;
     let style = cfg.frame_style.window_bar;
     let is_rings = matches!(style, WindowBarStyle::Rings | WindowBarStyle::RingsRight);
     let start_x = if style.align_right() {
-        cfg.frame_x + cfg.frame_w.saturating_sub(dots_w + gap)
+        cfg.frame_x + cfg.frame_w.saturating_sub(dots_w + inset)
     } else {
-        cfg.frame_x + gap
+        cfg.frame_x + inset
     };
-    let cy = cfg.frame_y + bar_h / 2;
-    for (idx, color) in [[255, 95, 86], [255, 189, 46], [39, 201, 63]]
-        .iter()
-        .enumerate()
-    {
-        let cx = start_x + idx as u32 * (radius * 2 + gap) + radius;
-        let color_idx = find_closest_color(*color, palette);
+    let cy = cfg.frame_y as f32 + bar_h as f32 / 2.0;
+    for (idx, color) in WINDOW_BAR_COLORS.iter().enumerate() {
+        let cx = (start_x + idx as u32 * (radius * 2 + gap) + radius) as f32;
         if is_rings {
-            stroke_circle_idx(buf, w, cx, cy, radius, 2, color_idx);
+            draw_aa_ring_idx(
+                buf,
+                prev_buf,
+                palette,
+                cfg.canvas_w,
+                cfg.canvas_h,
+                cx,
+                cy,
+                radius as f32,
+                2.2,
+                *color,
+                default_bg,
+            );
         } else {
-            fill_circle_idx(buf, w, cx, cy, radius, color_idx);
+            draw_aa_circle_idx(
+                buf,
+                prev_buf,
+                palette,
+                cfg.canvas_w,
+                cfg.canvas_h,
+                cx,
+                cy,
+                radius as f32,
+                *color,
+                default_bg,
+            );
         }
     }
 }
 
-fn fill_circle_idx(buf: &mut [u8], w: u32, cx: u32, cy: u32, radius: u32, color_idx: u8) {
-    let r2 = (radius * radius) as i64;
-    for y in cy.saturating_sub(radius)..=cy + radius {
-        for x in cx.saturating_sub(radius)..=cx + radius {
-            let dx = x as i64 - cx as i64;
-            let dy = y as i64 - cy as i64;
-            if dx * dx + dy * dy <= r2 {
-                let i = (y * w + x) as usize;
-                if i < buf.len() {
-                    buf[i] = color_idx;
-                }
-            }
-        }
-    }
-}
-
-fn stroke_circle_idx(
+#[allow(clippy::too_many_arguments)]
+fn draw_aa_ring_idx(
     buf: &mut [u8],
+    prev_buf: Option<&[u8]>,
+    palette: &[[u8; 3]; 256],
     w: u32,
-    cx: u32,
-    cy: u32,
-    radius: u32,
-    stroke_w: u32,
-    color_idx: u8,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    stroke_w: f32,
+    color: [u8; 3],
+    default_bg: [u8; 3],
 ) {
-    let outer = radius as i64 + 1;
-    let inner = (radius.saturating_sub(stroke_w)) as i64;
-    let outer2 = outer * outer;
-    let inner2 = inner * inner;
-    for y in cy.saturating_sub(radius + 1)..=cy + radius + 1 {
-        for x in cx.saturating_sub(radius + 1)..=cx + radius + 1 {
-            let dx = x as i64 - cx as i64;
-            let dy = y as i64 - cy as i64;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= outer2 && d2 > inner2 {
-                let i = (y * w + x) as usize;
-                if i < buf.len() {
-                    buf[i] = color_idx;
-                }
+    let half_w = stroke_w * 0.5;
+    let outer_edge = r + half_w;
+    let inner_edge = (r - half_w).max(0.0);
+    let min_x = (cx - outer_edge - 1.5).floor().max(0.0) as i32;
+    let max_x = (cx + outer_edge + 1.5).ceil().min((w - 1) as f32) as i32;
+    let min_y = (cy - outer_edge - 1.5).floor().max(0.0) as i32;
+    let max_y = (cy + outer_edge + 1.5).ceil().min((h - 1) as f32) as i32;
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let outer_cov = (outer_edge + 0.5 - dist).clamp(0.0, 1.0);
+            let inner_cov = (dist - (inner_edge - 0.5)).clamp(0.0, 1.0);
+            let coverage = outer_cov.min(inner_cov);
+            if coverage > 0.0 {
+                blend_pixel_idx(
+                    buf, prev_buf, palette, w, x as u32, y as u32, color, coverage, default_bg,
+                );
             }
         }
     }
@@ -1561,6 +1589,7 @@ fn generate_256_palette(
     bg: [u8; 3],
     fg: [u8; 3],
     margin_fill: [u8; 3],
+    window_bar: WindowBarStyle,
 ) -> [[u8; 3]; 256] {
     let bg_lab = rgb_to_lab(bg);
     let fg_lab = rgb_to_lab(fg);
@@ -1598,13 +1627,21 @@ fn generate_256_palette(
         }
     }
 
-    // 22-step grayscale ramp across 232..254, reserving index 254 for exact margin_fill
-    // and index 255 for TRANSPARENT_COLOR_INDEX.
-    for i in 0..22 {
-        let t = (i as f32 + 1.0) / 23.0;
+    // Reserve slots 248..254 for exact window-bar traffic-light colors and
+    // their 50% background-blend AA midpoints when a window bar is enabled.
+    let gray_steps = if window_bar.enabled() { 16 } else { 22 };
+    for i in 0..gray_steps {
+        let t = (i as f32 + 1.0) / (gray_steps as f32 + 1.0);
         let lab = lerp_lab(t, base8_lab[0], base8_lab[7]);
         palette[idx] = lab_to_rgb(lab);
         idx += 1;
+    }
+
+    if window_bar.enabled() {
+        for (i, &c) in WINDOW_BAR_COLORS.iter().enumerate() {
+            palette[248 + i] = dim_color(c, bg);
+            palette[251 + i] = c;
+        }
     }
 
     palette[254] = margin_fill;
