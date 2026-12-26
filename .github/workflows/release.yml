@@ -79,12 +79,12 @@ jobs:
 
           # macOS targets (built natively)
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             build_tool: cargo
             zig_target: x86_64-macos
 
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             build_tool: cargo
             zig_target: aarch64-macos
 
