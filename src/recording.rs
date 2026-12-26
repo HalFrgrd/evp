@@ -396,4 +396,100 @@ impl Recording {
             title,
         })
     }
+
+    /// Incrementally reconstruct every frame in `0..self.frames.len()` in O(N) time
+    /// instead of replaying diffs from the previous keyframe on every index.
+    pub fn reconstruct_iter(&self) -> ReconstructIter<'_> {
+        ReconstructIter {
+            rec: self,
+            idx: 0,
+            total: (self.cols as usize) * (self.rows as usize),
+            state: None,
+        }
+    }
+}
+
+/// Incremental O(N) frame iterator returned by [`Recording::reconstruct_iter`].
+pub struct ReconstructIter<'a> {
+    rec: &'a Recording,
+    idx: usize,
+    total: usize,
+    state: Option<RawFrame>,
+}
+
+impl Iterator for ReconstructIter<'_> {
+    type Item = Option<RawFrame>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let frame = self.rec.frames.get(self.idx)?;
+        self.idx += 1;
+
+        match frame {
+            Frame::Key {
+                t_ms,
+                cursor,
+                default_fg,
+                default_bg,
+                cursor_color,
+                cursor_accent,
+                mouse_cursor,
+                title,
+                cells,
+            } => {
+                if cells.len() != self.total {
+                    self.state = None;
+                    return Some(None);
+                }
+                let raw = RawFrame {
+                    t_ms: *t_ms,
+                    cols: self.rec.cols,
+                    rows: self.rec.rows,
+                    cells: cells.clone(),
+                    cursor: *cursor,
+                    default_fg: *default_fg,
+                    default_bg: *default_bg,
+                    cursor_color: *cursor_color,
+                    cursor_accent: *cursor_accent,
+                    mouse_cursor: *mouse_cursor,
+                    title: title.clone(),
+                };
+                self.state = Some(raw.clone());
+                Some(Some(raw))
+            }
+            Frame::Diff {
+                t_ms,
+                cursor,
+                default_fg,
+                default_bg,
+                cursor_color,
+                cursor_accent,
+                mouse_cursor,
+                title,
+                changes,
+            } => {
+                let Some(state) = self.state.as_mut() else {
+                    return Some(None);
+                };
+                state.t_ms = *t_ms;
+                state.cursor = *cursor;
+                state.default_fg = *default_fg;
+                state.default_bg = *default_bg;
+                state.cursor_color = *cursor_color;
+                state.cursor_accent = *cursor_accent;
+                state.mouse_cursor = *mouse_cursor;
+                state.title = title.clone();
+                for ch in changes {
+                    if let Some(slot) = state.cells.get_mut(ch.idx as usize) {
+                        *slot = ch.cell.clone();
+                    }
+                }
+                Some(Some(state.clone()))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.rec.frames.len().saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
 }

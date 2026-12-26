@@ -36,7 +36,10 @@
 //!   the recorded cursor position.
 
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fmt::Write as _,
     fs::File,
+    hash::{Hash, Hasher},
     io::Write,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
@@ -53,7 +56,6 @@ use crate::font::SvgFontEmbeddingPolicy;
 use crate::font::load_font_family;
 use ab_glyph::Font;
 use base64::prelude::*;
-use std::collections::{BTreeSet, HashMap};
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
@@ -62,54 +64,52 @@ use crate::{
     style::{WINDOW_BAR_COLORS, rgb_hex, window_bar_dot_inset, window_bar_dot_metrics},
 };
 
-fn generate_style_block(frames: &[RawFrame], opts: &SvgOptions) -> Result<String> {
+fn generate_style_block(frames: &[&RawFrame], opts: &SvgOptions) -> Result<String> {
     let loaded = load_font_family(opts.font_path.as_deref())?;
 
-    if opts.no_system_fonts {
-        for frame in frames {
-            for cell in &frame.cells {
-                for c in cell.text.chars() {
-                    if is_box_drawing(c) || is_braille(c) {
-                        continue;
-                    }
-                    let (_, font) = loaded.font_set.select_for_char(cell.flags, c);
-                    if font.glyph_id(c).0 == 0 {
-                        return Err(anyhow::anyhow!(
-                            "Glyph not found in embedded fonts for character '{}' (U+{:04X})",
-                            c,
-                            c as u32
-                        ));
-                    }
+    if !opts.no_system_fonts && !opts.embed_fonts {
+        return Ok(String::new());
+    }
+
+    let mut used_fonts: HashMap<usize, BTreeSet<char>> = HashMap::new();
+    // Cache `(flags, char) -> (font_idx, glyph_found)` so repeated glyphs across
+    // frames/cells don't re-walk the font fallback chain.
+    let mut char_cache: HashMap<(u8, char), (usize, bool)> = HashMap::with_capacity(256);
+
+    for frame in frames {
+        for cell in &frame.cells {
+            if cell.text.is_empty() {
+                continue;
+            }
+            let style_key = cell.flags & (style_flags::BOLD | style_flags::ITALIC);
+            for c in cell.text.chars() {
+                if is_box_drawing(c) || is_braille(c) {
+                    continue;
+                }
+                let (idx, found) = *char_cache.entry((style_key, c)).or_insert_with(|| {
+                    let (idx, font) = loaded.font_set.select_for_char(cell.flags, c);
+                    (idx, font.glyph_id(c).0 != 0)
+                });
+                if opts.no_system_fonts && !found {
+                    return Err(anyhow::anyhow!(
+                        "Glyph not found in embedded fonts for character '{}' (U+{:04X})",
+                        c,
+                        c as u32
+                    ));
+                }
+                if opts.embed_fonts {
+                    used_fonts.entry(idx).or_default().insert(c);
                 }
             }
         }
     }
 
-    if !opts.embed_fonts {
+    if !opts.embed_fonts || used_fonts.is_empty() {
         return Ok(String::new());
     }
 
     let mut style = String::new();
     style.push_str("<style>\n");
-
-    let mut used_fonts: HashMap<usize, BTreeSet<char>> = HashMap::new();
-
-    // Check which fonts are actually selected/used by cells.
-    for frame in frames {
-        for cell in &frame.cells {
-            for c in cell.text.chars() {
-                if is_box_drawing(c) || is_braille(c) {
-                    continue;
-                }
-                let (idx, _) = loaded.font_set.select_for_char(cell.flags, c);
-                used_fonts.entry(idx).or_default().insert(c);
-            }
-        }
-    }
-
-    if used_fonts.is_empty() {
-        return Ok(String::new());
-    }
 
     // Embed the used fonts.
     let mut sorted_indices: Vec<_> = used_fonts.keys().copied().collect();
@@ -301,10 +301,8 @@ pub fn render_svg(rec: &Recording, opts: &SvgOptions, out: &Path) -> Result<()> 
         out.to_path_buf(),
     )?;
 
-    for i in 0..rec.frames.len() {
-        let frame = rec
-            .reconstruct(i)
-            .ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
+    for (i, frame) in rec.reconstruct_iter().enumerate() {
+        let frame = frame.ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
         if stream.tx.send(frame).is_err() {
             break;
         }
@@ -330,12 +328,10 @@ pub fn render_svg_to_string(rec: &Recording, opts: &SvgOptions) -> Result<String
         rec.letter_spacing,
     );
 
-    // Reconstruct every frame up-front.
+    // Reconstruct every frame incrementally in O(N).
     let mut frames: Vec<RawFrame> = Vec::with_capacity(rec.frames.len());
-    for i in 0..rec.frames.len() {
-        let f = rec
-            .reconstruct(i)
-            .ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
+    for (i, f) in rec.reconstruct_iter().enumerate() {
+        let f = f.ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
         frames.push(f);
     }
 
@@ -613,8 +609,9 @@ pub struct TSpan {
 
 impl TSpan {
     #[allow(clippy::too_many_arguments)]
-    fn to_svg_string(
+    fn write_svg(
         &self,
+        out: &mut String,
         color_classes: &HashMap<[u8; 3], String>,
         parent_start_ms: u32,
         parent_end_ms: u32,
@@ -622,92 +619,94 @@ impl TSpan {
         default_letter_spacing: f32,
         default_fg: Option<[u8; 3]>,
         make_transparent: bool,
-    ) -> String {
-        let x_str = self
-            .x_coords
-            .iter()
-            .map(|x| {
-                let formatted = format!("{:.2}", x);
-                let mut trimmed = formatted.trim_end_matches('0');
-                if trimmed.ends_with('.') {
-                    trimmed = &trimmed[..trimmed.len() - 1];
-                }
-                trimmed.to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut styles = Vec::new();
-        if (self.letter_spacing - default_letter_spacing).abs() >= 1e-5 {
-            styles.push(format!(
-                "letter-spacing: {}px",
-                format_seconds(self.letter_spacing)
-            ));
+    ) {
+        out.push_str(r#"<tspan x=""#);
+        for (idx, &x) in self.x_coords.iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            write_trimmed_f32_2(out, x);
         }
-        if make_transparent {
-            styles.push("fill-opacity: 0".to_string());
-        }
-        let style = if styles.is_empty() {
-            String::new()
-        } else {
-            format!(r#" style="{}""#, styles.join("; "))
-        };
+        out.push('"');
 
         let is_tspan_static = is_static(self.start_ms, self.end_ms, total_ms);
         let matches_parent = self.start_ms <= parent_start_ms && self.end_ms >= parent_end_ms;
         let is_hidden = !is_tspan_static && !matches_parent;
 
-        let mut style_classes = Vec::new();
-        if self.bold {
-            style_classes.push("b");
+        let color_cls = color_classes.get(&self.fg);
+        if color_cls.is_none() && Some(self.fg) != default_fg {
+            out.push_str(r#" fill=""#);
+            write_rgb_hex(out, self.fg);
+            out.push('"');
         }
-        if self.italic {
-            style_classes.push("i");
+
+        let has_class = self.bold
+            || self.italic
+            || self.underline
+            || self.strikethrough
+            || is_hidden
+            || color_cls.is_some();
+        if has_class {
+            out.push_str(r#" class=""#);
+            let mut first = true;
+            let mut push_cls = |out: &mut String, cls: &str| {
+                if !first {
+                    out.push(' ');
+                }
+                first = false;
+                out.push_str(cls);
+            };
+            if self.bold {
+                push_cls(out, "b");
+            }
+            if self.italic {
+                push_cls(out, "i");
+            }
+            if self.underline && self.strikethrough {
+                push_cls(out, "us");
+            } else if self.underline {
+                push_cls(out, "u");
+            } else if self.strikethrough {
+                push_cls(out, "s");
+            }
+            if is_hidden {
+                push_cls(out, "h");
+            }
+            if let Some(cls) = color_cls {
+                push_cls(out, cls);
+            }
+            out.push('"');
         }
-        if self.underline && self.strikethrough {
-            style_classes.push("us");
-        } else if self.underline {
-            style_classes.push("u");
-        } else if self.strikethrough {
-            style_classes.push("s");
+
+        let has_ls = (self.letter_spacing - default_letter_spacing).abs() >= 1e-5;
+        if has_ls || make_transparent {
+            out.push_str(r#" style=""#);
+            if has_ls {
+                out.push_str("letter-spacing: ");
+                write_seconds(out, self.letter_spacing);
+                out.push_str("px");
+                if make_transparent {
+                    out.push_str("; ");
+                }
+            }
+            if make_transparent {
+                out.push_str("fill-opacity: 0");
+            }
+            out.push('"');
         }
+
+        out.push('>');
+
         if is_hidden {
-            style_classes.push("h");
+            write_visibility_set(out, self.start_ms, self.end_ms, total_ms);
         }
 
-        let mut fill_attr = String::new();
-        if let Some(cls) = color_classes.get(&self.fg) {
-            style_classes.push(cls);
-        } else if Some(self.fg) != default_fg {
-            fill_attr = format!(r#" fill="{}""#, rgb_hex(self.fg));
-        }
-
-        let class_attr = if !style_classes.is_empty() {
-            format!(r#" class="{}""#, style_classes.join(" "))
-        } else {
-            String::new()
-        };
-
-        let set_str = if is_hidden {
-            visibility_set(self.start_ms, self.end_ms, total_ms)
-        } else {
-            String::new()
-        };
-
-        let mut anim_str = String::new();
         for anim in &self.style_animations {
-            anim_str.push_str(&anim.to_svg_string(color_classes, is_hidden));
+            out.push_str(&anim.to_svg_string(color_classes, is_hidden));
         }
 
-        format!(
-            r#"<tspan x="{x}"{fill}{cls}{s}>{set}{anim}{txt}</tspan>"#,
-            x = x_str,
-            fill = fill_attr,
-            cls = class_attr,
-            s = style,
-            set = set_str,
-            anim = anim_str,
-            txt = escape_text(&self.text),
-        )
+        write_escape_text(out, &self.text);
+        out.push_str("</tspan>");
     }
 }
 
@@ -719,26 +718,27 @@ pub struct YAnimation {
 }
 
 impl YAnimation {
-    fn to_svg_string(&self) -> String {
-        let values_str = self
-            .segments
-            .iter()
-            .map(|(y, _)| y.to_string())
-            .collect::<Vec<_>>()
-            .join(";");
-        let key_times_str = self
-            .segments
-            .iter()
-            .map(|(_, start)| format_key_time((start - self.begin_ms) as f32 / self.dur_ms as f32))
-            .collect::<Vec<_>>()
-            .join(";");
-        format!(
-            r#"<animate attributeName="y" calcMode="discrete" values="{values}" keyTimes="{key_times}" dur="{dur}" begin="{begin}" fill="freeze"/>"#,
-            values = values_str,
-            key_times = key_times_str,
-            dur = format_time(self.dur_ms),
-            begin = format_begin(self.begin_ms),
-        )
+    fn write_svg(&self, out: &mut String) {
+        out.push_str(r#"<animate attributeName="y" calcMode="discrete" values=""#);
+        for (idx, &(y, _)) in self.segments.iter().enumerate() {
+            if idx > 0 {
+                out.push(';');
+            }
+            let _ = write!(out, "{y}");
+        }
+        out.push_str(r#"" keyTimes=""#);
+        let dur_f = self.dur_ms as f32;
+        for (idx, &(_, start)) in self.segments.iter().enumerate() {
+            if idx > 0 {
+                out.push(';');
+            }
+            write_key_time(out, (start - self.begin_ms) as f32 / dur_f);
+        }
+        out.push_str(r#"" dur=""#);
+        write_time(out, self.dur_ms);
+        out.push_str(r#"" begin=""#);
+        write_begin(out, self.begin_ms);
+        out.push_str(r#"" fill="freeze"/>"#);
     }
 
     fn to_svg_transform_animation(&self, cell_x: f32, baseline: u32) -> String {
@@ -1318,6 +1318,457 @@ fn render_box_drawing_shape_group(
     Some(result)
 }
 
+type PositionedTSpans<'a> = Vec<(u32, &'a TSpan)>;
+type BoxIntervalMap<'a> = BTreeMap<(bool, u32, u32), PositionedTSpans<'a>>;
+type BgScrollKey = (u32, u32, u32, [u8; 3], u32);
+
+/// Emit coalesced vector box-drawing shapes for a set of `(baseline_y, &TSpan)` items that
+/// already share their enclosing visibility/transform `<g>`.
+///
+/// Merges abutting horizontal (`─`, `━`) and vertical (`│`, `┃`) line segments into compact
+/// multi-segment `<path>` elements and groups shapes by `fg` colour. Returns the list of
+/// `(baseline_y, &TSpan)` entries that did NOT have a vector path (and thus need visible
+/// text fallback).
+fn write_box_shapes_inner<'a>(
+    out: &mut String,
+    items: &[(u32, &'a TSpan)],
+) -> (PositionedTSpans<'a>, PositionedTSpans<'a>) {
+    // Group vector-backed cells by fg color.
+    // (h_segs: (y_line_bits, sw_bits, x0, x1), v_segs: (x_line_bits, sw_bits, y0, y1), other: (cx, cy, xml))
+    struct FgShapes {
+        h_segs: Vec<(u32, u32, f32, f32)>,
+        v_segs: Vec<(u32, u32, f32, f32)>,
+        other: Vec<(f32, f32, String)>,
+    }
+
+    let mut by_fg: BTreeMap<[u8; 3], FgShapes> = BTreeMap::new();
+    let mut vector_tspans: Vec<(u32, &'a TSpan)> = Vec::new();
+    let mut fallback_tspans: Vec<(u32, &'a TSpan)> = Vec::new();
+
+    for &(baseline_y, tspan) in items {
+        let cell_w = tspan.cell_w as f32;
+        let cell_h = tspan.cell_h as f32;
+        let lw = (cell_w * 0.08).max(1.0);
+        let hw = lw * 2.5;
+        let d_off = (lw * 1.5).max(1.2);
+        let r = (cell_w * 0.45).min(cell_h * 0.45);
+        let cell_y = baseline_y as f32 - tspan.baseline as f32;
+
+        // First verify every non-newline char in this tspan has a vector path.
+        let mut char_paths: Vec<(usize, char, Option<String>)> = Vec::new();
+        let mut all_vector = true;
+        let mut coord_idx = 0usize;
+        for ch in tspan.text.chars() {
+            if ch == '\n' || ch == '\r' {
+                continue;
+            }
+            match ch {
+                '─' | '━' | '│' | '┃' => char_paths.push((coord_idx, ch, None)),
+                _ => {
+                    if let Some(xml) = get_box_drawing_path(ch, cell_w, cell_h, lw, hw, d_off, r) {
+                        char_paths.push((coord_idx, ch, Some(xml)));
+                    } else {
+                        all_vector = false;
+                        break;
+                    }
+                }
+            }
+            coord_idx += 1;
+        }
+
+        if !all_vector || char_paths.is_empty() {
+            fallback_tspans.push((baseline_y, tspan));
+            continue;
+        }
+
+        vector_tspans.push((baseline_y, tspan));
+        let entry = by_fg.entry(tspan.fg).or_insert_with(|| FgShapes {
+            h_segs: Vec::new(),
+            v_segs: Vec::new(),
+            other: Vec::new(),
+        });
+
+        for (i, ch, xml_opt) in char_paths {
+            let cell_x = tspan.x_coords[i];
+            match ch {
+                '─' => {
+                    let y_line = cell_y + cell_h * 0.5;
+                    entry
+                        .h_segs
+                        .push((y_line.to_bits(), lw.to_bits(), cell_x, cell_x + cell_w));
+                }
+                '━' => {
+                    let y_line = cell_y + cell_h * 0.5;
+                    entry
+                        .h_segs
+                        .push((y_line.to_bits(), hw.to_bits(), cell_x, cell_x + cell_w));
+                }
+                '│' => {
+                    let x_line = cell_x + cell_w * 0.5;
+                    entry
+                        .v_segs
+                        .push((x_line.to_bits(), lw.to_bits(), cell_y, cell_y + cell_h));
+                }
+                '┃' => {
+                    let x_line = cell_x + cell_w * 0.5;
+                    entry
+                        .v_segs
+                        .push((x_line.to_bits(), hw.to_bits(), cell_y, cell_y + cell_h));
+                }
+                _ => {
+                    if let Some(xml) = xml_opt {
+                        entry.other.push((cell_x, cell_y, xml));
+                    }
+                }
+            }
+        }
+    }
+
+    for (fg, mut shapes) in by_fg {
+        out.push_str(r#"<g fill=""#);
+        write_rgb_hex(out, fg);
+        out.push_str(r#"" stroke=""#);
+        write_rgb_hex(out, fg);
+        out.push_str(r#"">"#);
+
+        // Merge and emit horizontal runs grouped by stroke width.
+        if !shapes.h_segs.is_empty() {
+            shapes.h_segs.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then(a.0.cmp(&b.0))
+                    .then(a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            let mut by_sw: BTreeMap<u32, Vec<(f32, f32, f32)>> = BTreeMap::new();
+            for (y_bits, sw_bits, x0, x1) in shapes.h_segs {
+                let y = f32::from_bits(y_bits);
+                let list = by_sw.entry(sw_bits).or_default();
+                if let Some(last) = list.last_mut()
+                    && (last.0 - y).abs() < 0.01
+                    && (x0 - last.2).abs() < 0.05
+                {
+                    last.2 = x1;
+                } else {
+                    list.push((y, x0, x1));
+                }
+            }
+            for (sw_bits, segs) in by_sw {
+                let sw = f32::from_bits(sw_bits);
+                out.push_str(r#"<path d=""#);
+                for (i, (y, x0, x1)) in segs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push('M');
+                    write_trimmed_f32_2(out, x0);
+                    out.push(' ');
+                    write_trimmed_f32_2(out, y);
+                    out.push('H');
+                    write_trimmed_f32_2(out, x1);
+                }
+                out.push_str(r#"" fill="none" stroke-width=""#);
+                write_trimmed_f32_2(out, sw);
+                out.push_str(r#"" stroke-linecap="butt"/>"#);
+            }
+        }
+
+        // Merge and emit vertical runs grouped by stroke width.
+        if !shapes.v_segs.is_empty() {
+            shapes.v_segs.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then(a.0.cmp(&b.0))
+                    .then(a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            let mut by_sw: BTreeMap<u32, Vec<(f32, f32, f32)>> = BTreeMap::new();
+            for (x_bits, sw_bits, y0, y1) in shapes.v_segs {
+                let x = f32::from_bits(x_bits);
+                let list = by_sw.entry(sw_bits).or_default();
+                if let Some(last) = list.last_mut()
+                    && (last.0 - x).abs() < 0.01
+                    && (y0 - last.2).abs() < 0.05
+                {
+                    last.2 = y1;
+                } else {
+                    list.push((x, y0, y1));
+                }
+            }
+            for (sw_bits, segs) in by_sw {
+                let sw = f32::from_bits(sw_bits);
+                out.push_str(r#"<path d=""#);
+                for (i, (x, y0, y1)) in segs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push('M');
+                    write_trimmed_f32_2(out, x);
+                    out.push(' ');
+                    write_trimmed_f32_2(out, y0);
+                    out.push('V');
+                    write_trimmed_f32_2(out, y1);
+                }
+                out.push_str(r#"" fill="none" stroke-width=""#);
+                write_trimmed_f32_2(out, sw);
+                out.push_str(r#"" stroke-linecap="butt"/>"#);
+            }
+        }
+
+        for (cx, cy, xml) in shapes.other {
+            out.push_str(r#"<g transform="translate("#);
+            write_trimmed_f32_2(out, cx);
+            out.push(',');
+            write_trimmed_f32_2(out, cy);
+            out.push_str(r#")">"#);
+            out.push_str(&xml);
+            out.push_str("</g>");
+        }
+
+        out.push_str("</g>");
+    }
+
+    (vector_tspans, fallback_tspans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_coalesced_box_group(
+    out: &mut String,
+    items: &[(u32, &TSpan)],
+    is_st: bool,
+    start_ms: u32,
+    end_ms: u32,
+    total_ms: u32,
+    color_classes: &HashMap<[u8; 3], String>,
+    default_letter_spacing: f32,
+    default_fg: Option<[u8; 3]>,
+) {
+    if !is_st {
+        out.push_str(r#"<g class="h">"#);
+        write_visibility_set(out, start_ms, end_ms, total_ms);
+    }
+
+    let (vector_tspans, fallback_tspans) = write_box_shapes_inner(out, items);
+
+    // Emit compact transparent copy-paste text grouped by row `y` for vector-backed box chars.
+    if !vector_tspans.is_empty() {
+        let mut by_y: BTreeMap<u32, Vec<&TSpan>> = BTreeMap::new();
+        for (y, t) in vector_tspans {
+            by_y.entry(y).or_default().push(t);
+        }
+        for (y, mut tspans) in by_y {
+            tspans.sort_by(|a, b| {
+                a.x_coords[0]
+                    .partial_cmp(&b.x_coords[0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let _ = write!(out, r#"<text y="{y}" fill-opacity="0"><tspan x=""#);
+            let mut first = true;
+            for t in &tspans {
+                for &x in &t.x_coords {
+                    if !first {
+                        out.push(' ');
+                    }
+                    first = false;
+                    write_trimmed_f32_2(out, x);
+                }
+            }
+            out.push_str(r#"">"#);
+            for t in &tspans {
+                write_escape_text(out, &t.text);
+            }
+            out.push_str("</tspan></text>");
+        }
+    }
+
+    // Fallback visible text for any box-drawing chars without vector paths.
+    for (y, tspan) in fallback_tspans {
+        let _ = write!(out, r#"<text y="{y}">"#);
+        tspan.write_svg(
+            out,
+            color_classes,
+            start_ms,
+            end_ms,
+            total_ms,
+            default_letter_spacing,
+            default_fg,
+            false,
+        );
+        out.push_str("</text>");
+    }
+
+    if !is_st {
+        out.push_str("</g>");
+    }
+}
+
+fn write_scrolling_text_element_coalesced(
+    out: &mut String,
+    te: &TextElement,
+    color_classes: &HashMap<[u8; 3], String>,
+    total_ms: u32,
+    default_letter_spacing: f32,
+    default_fg: Option<[u8; 3]>,
+) {
+    let Some(ref anim) = te.y_animation else {
+        te.write_svg(
+            out,
+            color_classes,
+            total_ms,
+            default_letter_spacing,
+            default_fg,
+        );
+        return;
+    };
+
+    let is_el_static = is_static(te.start_ms, te.end_ms, total_ms);
+    let mut non_box: Vec<&TSpan> = Vec::new();
+    let mut box_by_interval: BoxIntervalMap<'_> = BTreeMap::new();
+
+    for t in &te.tspans {
+        if t.is_box {
+            let matches_parent = t.start_ms <= te.start_ms && t.end_ms >= te.end_ms;
+            let st = matches_parent || is_static(t.start_ms, t.end_ms, total_ms);
+            let key = if st {
+                (true, te.start_ms, te.end_ms)
+            } else {
+                (false, t.start_ms, t.end_ms)
+            };
+            box_by_interval.entry(key).or_default().push((te.y, t));
+        } else {
+            non_box.push(t);
+        }
+    }
+
+    if !is_el_static {
+        out.push_str(r#"<g class="h">"#);
+        write_visibility_set(out, te.start_ms, te.end_ms, total_ms);
+    }
+
+    // Emit all non-box tspans on this scrolling row with a single `<animate attributeName="y"/>`.
+    if !non_box.is_empty() {
+        let _ = write!(out, r#"<text y="{}">"#, te.y);
+        anim.write_svg(out);
+        for t in non_box {
+            t.write_svg(
+                out,
+                color_classes,
+                te.start_ms,
+                te.end_ms,
+                total_ms,
+                default_letter_spacing,
+                default_fg,
+                false,
+            );
+        }
+        out.push_str("</text>");
+    }
+
+    // Emit all vector box shapes on this scrolling row inside ONE relative `<animateTransform>`.
+    if !box_by_interval.is_empty() {
+        let base_y = te.y as i64;
+        out.push_str(r#"<g><animateTransform attributeName="transform" type="translate" calcMode="discrete" values=""#);
+        for (i, &(seg_y, _)) in anim.segments.iter().enumerate() {
+            if i > 0 {
+                out.push(';');
+            }
+            let _ = write!(out, "0,{}", seg_y as i64 - base_y);
+        }
+        out.push_str(r#"" keyTimes=""#);
+        let dur_f = anim.dur_ms as f32;
+        for (i, &(_, start)) in anim.segments.iter().enumerate() {
+            if i > 0 {
+                out.push(';');
+            }
+            write_key_time(out, (start - anim.begin_ms) as f32 / dur_f);
+        }
+        out.push_str(r#"" dur=""#);
+        write_time(out, anim.dur_ms);
+        out.push_str(r#"" begin=""#);
+        write_begin(out, anim.begin_ms);
+        out.push_str(r#"" fill="freeze"/>"#);
+
+        let mut all_vector: Vec<(bool, u32, u32, Vec<&TSpan>)> = Vec::new();
+        let mut all_fallback: Vec<&TSpan> = Vec::new();
+
+        for ((is_st, s_ms, e_ms), items) in box_by_interval {
+            if !is_st {
+                out.push_str(r#"<g class="h">"#);
+                write_visibility_set(out, s_ms, e_ms, total_ms);
+            }
+            let (vec_ts, fb_ts) = write_box_shapes_inner(out, &items);
+            if !is_st {
+                out.push_str("</g>");
+            }
+            if !vec_ts.is_empty() {
+                all_vector.push((
+                    is_st,
+                    s_ms,
+                    e_ms,
+                    vec_ts.into_iter().map(|(_, t)| t).collect(),
+                ));
+            }
+            for (_, t) in fb_ts {
+                all_fallback.push(t);
+            }
+        }
+        out.push_str("</g>");
+
+        // Transparent copy-paste text for scrolling vector-backed box chars.
+        if !all_vector.is_empty() {
+            let _ = write!(out, r#"<text y="{}" fill-opacity="0">"#, te.y);
+            anim.write_svg(out);
+            for (is_st, s_ms, e_ms, mut tspans) in all_vector {
+                tspans.sort_by(|a, b| {
+                    a.x_coords[0]
+                        .partial_cmp(&b.x_coords[0])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                out.push_str(r#"<tspan x=""#);
+                let mut first = true;
+                for t in &tspans {
+                    for &x in &t.x_coords {
+                        if !first {
+                            out.push(' ');
+                        }
+                        first = false;
+                        write_trimmed_f32_2(out, x);
+                    }
+                }
+                if !is_st {
+                    out.push_str(r#"" class="h">"#);
+                    write_visibility_set(out, s_ms, e_ms, total_ms);
+                } else {
+                    out.push_str(r#"">"#);
+                }
+                for t in &tspans {
+                    write_escape_text(out, &t.text);
+                }
+                out.push_str("</tspan>");
+            }
+            out.push_str("</text>");
+        }
+
+        if !all_fallback.is_empty() {
+            let _ = write!(out, r#"<text y="{}">"#, te.y);
+            anim.write_svg(out);
+            for t in all_fallback {
+                t.write_svg(
+                    out,
+                    color_classes,
+                    te.start_ms,
+                    te.end_ms,
+                    total_ms,
+                    default_letter_spacing,
+                    default_fg,
+                    false,
+                );
+            }
+            out.push_str("</text>");
+        }
+    }
+
+    if !is_el_static {
+        out.push_str("</g>");
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextElement {
     pub y: u32,
@@ -1328,6 +1779,28 @@ pub struct TextElement {
 }
 
 impl TextElement {
+    fn content_hash(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.tspans.len().hash(&mut h);
+        for t in &self.tspans {
+            t.x_coords.len().hash(&mut h);
+            for &x in &t.x_coords {
+                x.to_bits().hash(&mut h);
+            }
+            t.text.hash(&mut h);
+            t.fg.hash(&mut h);
+            let flags = (t.bold as u8)
+                | ((t.italic as u8) << 1)
+                | ((t.underline as u8) << 2)
+                | ((t.strikethrough as u8) << 3)
+                | ((t.is_box as u8) << 4);
+            flags.hash(&mut h);
+            t.scale_y.to_bits().hash(&mut h);
+            t.letter_spacing.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub fn content_equals(&self, other: &Self) -> bool {
         if self.tspans.len() != other.tspans.len() {
             return false;
@@ -1357,23 +1830,47 @@ impl TextElement {
         default_letter_spacing: f32,
         default_fg: Option<[u8; 3]>,
     ) -> String {
-        let mut text_tags = Vec::new();
-        let mut current_non_box: Vec<&TSpan> = Vec::new();
+        let mut out = String::new();
+        self.write_svg(
+            &mut out,
+            color_classes,
+            total_ms,
+            default_letter_spacing,
+            default_fg,
+        );
+        out
+    }
 
+    pub fn write_svg(
+        &self,
+        out: &mut String,
+        color_classes: &HashMap<[u8; 3], String>,
+        total_ms: u32,
+        default_letter_spacing: f32,
+        default_fg: Option<[u8; 3]>,
+    ) {
         let parent_start = self.start_ms;
         let parent_end = self.end_ms;
+        let is_el_static = is_static(self.start_ms, self.end_ms, total_ms);
 
-        let flush_non_box = |non_box: &mut Vec<&TSpan>, tags: &mut Vec<String>| {
-            if non_box.is_empty() {
+        // Fast path: no box-drawing tspans (99%+ of elements) — stream directly into `out`.
+        if !self.tspans.iter().any(|t| t.is_box) {
+            if self.tspans.is_empty() {
                 return;
             }
-            let mut s = String::new();
-            s.push_str(&format!(r#"<text y="{}">"#, self.y));
-            if let Some(ref anim) = self.y_animation {
-                s.push_str(&anim.to_svg_string());
+            let _ = write!(out, r#"<text y="{}""#, self.y);
+            if !is_el_static {
+                out.push_str(r#" class="h">"#);
+                write_visibility_set(out, self.start_ms, self.end_ms, total_ms);
+            } else {
+                out.push('>');
             }
-            for tspan in non_box.iter() {
-                s.push_str(&tspan.to_svg_string(
+            if let Some(ref anim) = self.y_animation {
+                anim.write_svg(out);
+            }
+            for tspan in &self.tspans {
+                tspan.write_svg(
+                    out,
                     color_classes,
                     parent_start,
                     parent_end,
@@ -1381,7 +1878,35 @@ impl TextElement {
                     default_letter_spacing,
                     default_fg,
                     false,
-                ));
+                );
+            }
+            out.push_str("</text>");
+            return;
+        }
+
+        let mut text_tags = Vec::new();
+        let mut current_non_box: Vec<&TSpan> = Vec::new();
+
+        let flush_non_box = |non_box: &mut Vec<&TSpan>, tags: &mut Vec<String>| {
+            if non_box.is_empty() {
+                return;
+            }
+            let mut s = String::new();
+            let _ = write!(s, r#"<text y="{}">"#, self.y);
+            if let Some(ref anim) = self.y_animation {
+                anim.write_svg(&mut s);
+            }
+            for tspan in non_box.iter() {
+                tspan.write_svg(
+                    &mut s,
+                    color_classes,
+                    parent_start,
+                    parent_end,
+                    total_ms,
+                    default_letter_spacing,
+                    default_fg,
+                    false,
+                );
             }
             s.push_str("</text>");
             tags.push(s);
@@ -1404,19 +1929,14 @@ impl TextElement {
                     text_tags.push(shapes_svg.clone());
                 }
 
-                let text_length = if let (Some(&first_x), Some(&last_x)) =
+                let mut text_length = String::new();
+                if let (Some(&first_x), Some(&last_x)) =
                     (tspan.x_coords.first(), tspan.x_coords.last())
                 {
-                    let val = (last_x - first_x) + tspan.cell_w as f32;
-                    let formatted = format!("{:.2}", val);
-                    let mut trimmed = formatted.trim_end_matches('0');
-                    if trimmed.ends_with('.') {
-                        trimmed = &trimmed[..trimmed.len() - 1];
-                    }
-                    trimmed.to_string()
+                    write_trimmed_f32_2(&mut text_length, (last_x - first_x) + tspan.cell_w as f32);
                 } else {
-                    tspan.cell_w.to_string()
-                };
+                    let _ = write!(text_length, "{}", tspan.cell_w);
+                }
                 let scale_y = tspan.scale_y;
                 let y = self.y;
                 let transform = if scale_y > 1.0 {
@@ -1433,17 +1953,19 @@ impl TextElement {
                 };
 
                 let mut s = String::new();
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     r#"<text x="{x}" y="{y}"{transform} textLength="{text_length}" lengthAdjust="spacingAndGlyphs">"#,
                     x = tspan.x_coords[0],
                     y = y,
                     transform = transform,
                     text_length = text_length,
-                ));
+                );
                 if let Some(ref anim) = self.y_animation {
-                    s.push_str(&anim.to_svg_string());
+                    anim.write_svg(&mut s);
                 }
-                s.push_str(&tspan.to_svg_string(
+                tspan.write_svg(
+                    &mut s,
                     color_classes,
                     parent_start,
                     parent_end,
@@ -1451,7 +1973,7 @@ impl TextElement {
                     default_letter_spacing,
                     default_fg,
                     shapes_opt.is_some(),
-                ));
+                );
                 s.push_str("</text>");
                 text_tags.push(s);
             } else {
@@ -1460,30 +1982,27 @@ impl TextElement {
         }
         flush_non_box(&mut current_non_box, &mut text_tags);
 
-        if is_static(self.start_ms, self.end_ms, total_ms) {
-            text_tags.join("")
-        } else {
-            if text_tags.len() == 1 {
-                let tag = &text_tags[0];
-                if let Some(idx) = tag.find('>') {
-                    let mut opt = String::new();
-                    opt.push_str(&tag[..idx]);
-                    opt.push_str(r#" class="h""#);
-                    opt.push('>');
-                    let set_str = visibility_set(self.start_ms, self.end_ms, total_ms);
-                    opt.push_str(&set_str);
-                    opt.push_str(&tag[idx + 1..]);
-                    opt
-                } else {
-                    tag.clone()
-                }
-            } else {
-                format!(
-                    r#"<g class="h">{}{}</g>"#,
-                    visibility_set(self.start_ms, self.end_ms, total_ms),
-                    text_tags.join(""),
-                )
+        if is_el_static {
+            for tag in &text_tags {
+                out.push_str(tag);
             }
+        } else if text_tags.len() == 1 {
+            let tag = &text_tags[0];
+            if let Some(idx) = tag.find('>') {
+                out.push_str(&tag[..idx]);
+                out.push_str(r#" class="h">"#);
+                write_visibility_set(out, self.start_ms, self.end_ms, total_ms);
+                out.push_str(&tag[idx + 1..]);
+            } else {
+                out.push_str(tag);
+            }
+        } else {
+            out.push_str(r#"<g class="h">"#);
+            write_visibility_set(out, self.start_ms, self.end_ms, total_ms);
+            for tag in &text_tags {
+                out.push_str(tag);
+            }
+            out.push_str("</g>");
         }
     }
 }
@@ -1589,26 +2108,131 @@ fn is_static(start_ms: u32, end_ms: u32, total_ms: u32) -> bool {
     start_ms <= 40 && (end_ms >= total_ms || total_ms.saturating_sub(end_ms) <= 200)
 }
 
-fn format_seconds(s: f32) -> String {
-    let formatted = format!("{:.3}", s);
-    let mut trimmed = formatted.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        trimmed = &trimmed[..trimmed.len() - 1];
+#[inline]
+fn write_rgb_hex(out: &mut String, rgb: [u8; 3]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('#');
+    if (rgb[0] >> 4) == (rgb[0] & 0x0f)
+        && (rgb[1] >> 4) == (rgb[1] & 0x0f)
+        && (rgb[2] >> 4) == (rgb[2] & 0x0f)
+    {
+        out.push(HEX[(rgb[0] & 0x0f) as usize] as char);
+        out.push(HEX[(rgb[1] & 0x0f) as usize] as char);
+        out.push(HEX[(rgb[2] & 0x0f) as usize] as char);
+    } else {
+        for b in rgb {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
-    trimmed.to_string()
+}
+
+fn compact_rgb_hex(rgb: [u8; 3]) -> String {
+    let mut s = String::with_capacity(7);
+    write_rgb_hex(&mut s, rgb);
+    s
+}
+
+#[inline]
+fn write_trimmed_f32_2(out: &mut String, val: f32) {
+    let rounded = (val * 100.0).round() as i64;
+    if rounded % 100 == 0 {
+        let _ = write!(out, "{}", rounded / 100);
+        return;
+    }
+    let start = out.len();
+    let _ = write!(out, "{val:.2}");
+    while out.len() > start && out.ends_with('0') {
+        out.pop();
+    }
+    if out.len() > start && out.ends_with('.') {
+        out.pop();
+    }
+}
+
+#[inline]
+fn write_seconds(out: &mut String, s: f32) {
+    let start = out.len();
+    let _ = write!(out, "{s:.3}");
+    while out.len() > start && out.ends_with('0') {
+        out.pop();
+    }
+    if out.len() > start && out.ends_with('.') {
+        out.pop();
+    }
+}
+
+#[inline]
+fn write_key_time(out: &mut String, s: f32) {
+    let start = out.len();
+    let _ = write!(out, "{s:.4}");
+    while out.len() > start && out.ends_with('0') {
+        out.pop();
+    }
+    if out.len() > start && out.ends_with('.') {
+        out.pop();
+    }
+    if out.len() == start {
+        out.push('0');
+    }
+}
+
+#[inline]
+fn write_time(out: &mut String, ms: u32) {
+    write_seconds(out, ms as f32 / 1000.0);
+}
+
+#[inline]
+fn write_begin(out: &mut String, ms: u32) {
+    if ms <= 40 {
+        out.push_str("t.begin");
+    } else {
+        out.push_str("t.begin+");
+        write_time(out, ms);
+    }
+}
+
+#[inline]
+fn write_visibility_set(out: &mut String, start_ms: u32, end_ms: u32, total_ms: u32) {
+    out.push_str(r#"<set attributeName="visibility" to="visible" begin=""#);
+    write_begin(out, start_ms);
+    out.push_str(r#"" end=""#);
+    if end_ms >= total_ms {
+        out.push_str("t.end");
+    } else {
+        out.push_str("t.begin+");
+        write_time(out, end_ms);
+    }
+    out.push_str(r#""/>"#);
+}
+
+#[inline]
+fn write_escape_text(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'&' || b == b'<' || b == b'>') {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn format_seconds(s: f32) -> String {
+    let mut out = String::with_capacity(12);
+    write_seconds(&mut out, s);
+    out
 }
 
 fn format_key_time(s: f32) -> String {
-    let formatted = format!("{:.4}", s);
-    let mut trimmed = formatted.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        trimmed = &trimmed[..trimmed.len() - 1];
-    }
-    if trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    let mut out = String::with_capacity(12);
+    write_key_time(&mut out, s);
+    out
 }
 
 fn format_time(ms: u32) -> String {
@@ -1616,25 +2240,15 @@ fn format_time(ms: u32) -> String {
 }
 
 fn format_begin(ms: u32) -> String {
-    if ms <= 40 {
-        "t.begin".to_string()
-    } else {
-        format!("t.begin+{}", format_time(ms))
-    }
+    let mut out = String::with_capacity(16);
+    write_begin(&mut out, ms);
+    out
 }
 
 fn visibility_set(start_ms: u32, end_ms: u32, total_ms: u32) -> String {
-    let end = if end_ms >= total_ms {
-        "t.end".to_string()
-    } else {
-        format!("t.begin+{}", format_time(end_ms))
-    };
-
-    format!(
-        r#"<set attributeName="visibility" to="visible" begin="{}" end="{}"/>"#,
-        format_begin(start_ms),
-        end
-    )
+    let mut out = String::with_capacity(96);
+    write_visibility_set(&mut out, start_ms, end_ms, total_ms);
+    out
 }
 
 fn simplify_discrete_animation<T: PartialEq + Clone>(
@@ -1701,6 +2315,7 @@ fn serialize_cursor_rects(cursors: &[CursorRect], total_ms: u32) -> String {
 
         let mut last_x = list.first().map(|c| c.x).unwrap_or(0);
         let mut last_y = list.first().map(|c| c.y).unwrap_or(0);
+        let mut active_idx = 0usize;
 
         for i in 0..(boundaries.len() - 1) {
             let start = boundaries[i];
@@ -1708,7 +2323,13 @@ fn serialize_cursor_rects(cursors: &[CursorRect], total_ms: u32) -> String {
             let k = start as f32 / total_ms as f32;
             key_times_f32.push(k);
 
-            let active = list.iter().find(|c| c.start_ms <= start && c.end_ms >= end);
+            while active_idx < list.len() && list[active_idx].end_ms <= start {
+                active_idx += 1;
+            }
+            let active = list[active_idx..]
+                .iter()
+                .take_while(|c| c.start_ms <= start)
+                .find(|c| c.end_ms >= end);
             if let Some(c) = active {
                 x_vals.push(c.x);
                 y_vals.push(c.y);
@@ -2012,11 +2633,29 @@ fn serialize_mouse_elements(mouse_spans: &[MouseSpan], total_ms: u32) -> String 
 impl SvgDoc {
     pub fn to_svg(&self) -> String {
         let total_ms = (self.master_timer_dur * 1000.0).round() as u32;
-        // 1. Gather color classes
+        // 1. Gather color classes and track which style utility classes are actually used.
         let mut text_color_counts: HashMap<[u8; 3], usize> = HashMap::new();
+        let mut uses_bold = false;
+        let mut uses_italic = false;
+        let mut uses_underline = false;
+        let mut uses_strike = false;
+        let mut uses_us = false;
         for te in &self.text_elements {
             for tspan in &te.tspans {
                 *text_color_counts.entry(tspan.fg).or_default() += 1;
+                if tspan.bold {
+                    uses_bold = true;
+                }
+                if tspan.italic {
+                    uses_italic = true;
+                }
+                if tspan.underline && tspan.strikethrough {
+                    uses_us = true;
+                } else if tspan.underline {
+                    uses_underline = true;
+                } else if tspan.strikethrough {
+                    uses_strike = true;
+                }
             }
         }
         let most_common_text_color = text_color_counts
@@ -2042,51 +2681,57 @@ impl SvgDoc {
             if Some(color) == most_common_text_color {
                 continue;
             }
-            if color_counts[&color] >= 5 {
+            if color_counts[&color] >= 3 {
                 color_classes.insert(color, format!("c{}", class_id));
                 class_id += 1;
             }
         }
 
-        // 2. Assemble style block
+        // 2. Assemble style block (compact CSS, omitting unused style utility rules).
         let mut style = self.style_block.clone();
         let mut extra_css = String::new();
         if !self.is_static {
-            extra_css.push_str(".h { visibility: hidden; }\n");
+            extra_css.push_str(".h{visibility:hidden}\n");
         }
-        extra_css.push_str(".b { font-weight: bold; }\n");
-        extra_css.push_str(".i { font-style: italic; }\n");
-        extra_css.push_str(".u { text-decoration: underline; }\n");
-        extra_css.push_str(".s { text-decoration: line-through; }\n");
-        extra_css.push_str(".us { text-decoration: underline line-through; }\n");
-        extra_css.push_str("text, tspan { font-kerning: none; font-variant-ligatures: none; text-rendering: geometricPrecision; }\n");
+        if uses_bold {
+            extra_css.push_str(".b{font-weight:bold}\n");
+        }
+        if uses_italic {
+            extra_css.push_str(".i{font-style:italic}\n");
+        }
+        if uses_underline {
+            extra_css.push_str(".u{text-decoration:underline}\n");
+        }
+        if uses_strike {
+            extra_css.push_str(".s{text-decoration:line-through}\n");
+        }
+        if uses_us {
+            extra_css.push_str(".us{text-decoration:underline line-through}\n");
+        }
+        extra_css.push_str(
+            "text,tspan{font-kerning:none;font-variant-ligatures:none;text-rendering:geometricPrecision}\n",
+        );
         let letter_spacing_style = if self.letter_spacing != 0.0 {
-            format!(
-                "letter-spacing: {}px; ",
-                format_seconds(self.letter_spacing)
-            )
+            format!("letter-spacing:{}px;", format_seconds(self.letter_spacing))
         } else {
             String::new()
         };
         let fill_style = if let Some(default_fg) = most_common_text_color {
-            format!("fill: {}; ", rgb_hex(default_fg))
+            format!("fill:{};", compact_rgb_hex(default_fg))
         } else {
             String::new()
         };
         if !letter_spacing_style.is_empty() || !fill_style.is_empty() {
-            extra_css.push_str(&format!(
-                "text {{ {}{} }}\n",
-                letter_spacing_style, fill_style
-            ));
+            let _ = writeln!(extra_css, "text{{{letter_spacing_style}{fill_style}}}");
         }
         let mut sorted_entries: Vec<_> = color_classes.iter().collect();
         sorted_entries.sort_by_key(|(_, class_name)| class_name[1..].parse::<usize>().unwrap_or(0));
         for (color, class_name) in sorted_entries {
-            extra_css.push_str(&format!(
-                ".{} {{ fill: {}; }}\n",
-                class_name,
-                rgb_hex(*color)
-            ));
+            let _ = writeln!(
+                extra_css,
+                ".{class_name}{{fill:{}}}",
+                compact_rgb_hex(*color)
+            );
         }
 
         if style.ends_with("</style>\n") {
@@ -2099,7 +2744,8 @@ impl SvgDoc {
             style.push_str("</style>\n");
         }
 
-        let mut s = String::with_capacity(128 * 1024);
+        let est_cap = 64 * 1024 + self.bg_rects.len() * 64 + self.text_elements.len() * 256;
+        let mut s = String::with_capacity(est_cap);
         s.push_str(&format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!-- Created with EVP v{evp_ver} (sha: {sha}, frames: {frames}, cols: {cols}, rows: {rows}, fps: {fps}, render_time: {render_time}ms) -->
@@ -2218,7 +2864,7 @@ impl SvgDoc {
             };
             for segment in &self.title_segments {
                 let escaped_title = escape_text(&segment.title);
-                if self.is_static {
+                if self.is_static || is_static(segment.start_ms, segment.end_ms, total_ms) {
                     s.push_str(&format!(
                         r##"<text x="{cx}" y="{cy}" fill="#626268" text-anchor="middle" dominant-baseline="central" font-size="{title_fs}"{ff_attr} font-weight="normal">{escaped_title}</text>
 "##,
@@ -2253,66 +2899,282 @@ impl SvgDoc {
             ));
         }
 
-        // Background rects
-        for rect in &self.bg_rects {
-            let is_bg_static = is_static(rect.start_ms, rect.end_ms, total_ms);
-            let fill_attr = if let Some(cls) = color_classes.get(&rect.fill) {
-                if !is_bg_static {
-                    format!(r#" class="{} h""#, cls)
-                } else {
-                    format!(r#" class="{}""#, cls)
-                }
-            } else {
-                if !is_bg_static {
-                    format!(r#" fill="{}" class="h""#, rgb_hex(rect.fill))
-                } else {
-                    format!(r#" fill="{}""#, rgb_hex(rect.fill))
-                }
-            };
-            let rect_clip = if let Some(ref path) = rect.clip_path {
-                format!(r#" clip-path="url(#{})""#, path)
-            } else {
-                String::new()
-            };
-            if is_bg_static {
-                s.push_str(&format!(
-                    r#"<rect x="{x}" y="{y}" width="{w}" height="{h}"{fill}{clip}/>"#,
-                    x = rect.x,
-                    y = rect.y,
-                    w = rect.w,
-                    h = rect.h,
-                    fill = fill_attr,
-                    clip = rect_clip,
-                ));
-            } else {
-                let anim_str = if let Some(ref anim) = rect.y_animation {
-                    anim.to_svg_string()
-                } else {
-                    String::new()
+        // Background rects: hoist shared `clip-path` once and group non-scrolling rects
+        // sharing identical `(start_ms, end_ms)` into one `<g class="h"><set .../>`.
+        if !self.bg_rects.is_empty() {
+            let shared_clip = self.bg_rects[0].clip_path.as_deref().filter(|first| {
+                self.bg_rects
+                    .iter()
+                    .all(|r| r.clip_path.as_deref() == Some(*first))
+            });
+            if let Some(clip_id) = shared_clip {
+                let _ = write!(s, r#"<g clip-path="url(#{clip_id})">"#);
+            }
+
+            let write_bg_rect_open =
+                |out: &mut String, rect: &BgRect, add_hidden_cls: bool, emit_clip: bool| {
+                    let _ = write!(
+                        out,
+                        r#"<rect x="{}" y="{}" width="{}" height="{}""#,
+                        rect.x, rect.y, rect.w, rect.h
+                    );
+                    if let Some(cls) = color_classes.get(&rect.fill) {
+                        if add_hidden_cls {
+                            let _ = write!(out, r#" class="{cls} h""#);
+                        } else {
+                            let _ = write!(out, r#" class="{cls}""#);
+                        }
+                    } else {
+                        out.push_str(r#" fill=""#);
+                        write_rgb_hex(out, rect.fill);
+                        if add_hidden_cls {
+                            out.push_str(r#"" class="h""#);
+                        } else {
+                            out.push('"');
+                        }
+                    }
+                    if emit_clip && let Some(ref path) = rect.clip_path {
+                        let _ = write!(out, r#" clip-path="url(#{path})""#);
+                    }
                 };
-                let set_str = visibility_set(rect.start_ms, rect.end_ms, total_ms);
-                s.push_str(&format!(
-                    r#"<rect x="{x}" y="{y}" width="{w}" height="{h}"{fill}{clip}>{set}{anim}</rect>"#,
-                    x = rect.x,
-                    y = rect.y,
-                    w = rect.w,
-                    h = rect.h,
-                    fill = fill_attr,
-                    clip = rect_clip,
-                    set = set_str,
-                    anim = anim_str,
-                ));
+
+            let emit_clip = shared_clip.is_none();
+            let mut bg_by_interval: BTreeMap<(u32, u32), Vec<&BgRect>> = BTreeMap::new();
+            let mut bg_direct: Vec<&BgRect> = Vec::new();
+
+            for rect in &self.bg_rects {
+                let is_bg_static = is_static(rect.start_ms, rect.end_ms, total_ms);
+                if is_bg_static || rect.y_animation.is_some() {
+                    bg_direct.push(rect);
+                } else {
+                    bg_by_interval
+                        .entry((rect.start_ms, rect.end_ms))
+                        .or_default()
+                        .push(rect);
+                }
+            }
+
+            for rect in bg_direct {
+                let is_bg_static = is_static(rect.start_ms, rect.end_ms, total_ms);
+                write_bg_rect_open(&mut s, rect, !is_bg_static, emit_clip);
+                if is_bg_static {
+                    s.push_str("/>");
+                } else {
+                    s.push('>');
+                    write_visibility_set(&mut s, rect.start_ms, rect.end_ms, total_ms);
+                    if let Some(ref anim) = rect.y_animation {
+                        anim.write_svg(&mut s);
+                    }
+                    s.push_str("</rect>");
+                }
+            }
+
+            for ((start_ms, end_ms), rects) in bg_by_interval {
+                if rects.len() == 1 {
+                    let rect = rects[0];
+                    write_bg_rect_open(&mut s, rect, true, emit_clip);
+                    s.push('>');
+                    write_visibility_set(&mut s, start_ms, end_ms, total_ms);
+                    s.push_str("</rect>");
+                } else {
+                    s.push_str(r#"<g class="h">"#);
+                    write_visibility_set(&mut s, start_ms, end_ms, total_ms);
+                    for rect in rects {
+                        write_bg_rect_open(&mut s, rect, false, emit_clip);
+                        s.push_str("/>");
+                    }
+                    s.push_str("</g>");
+                }
+            }
+
+            if shared_clip.is_some() {
+                s.push_str("</g>");
             }
         }
 
-        // Text elements
+        // Text elements: partition non-scrolling non-box tspans by `(start_ms, end_ms)`
+        // so spans sharing an interval share one `<g class="h"><set .../>`. Coalesce
+        // box-drawing shapes (both static/interval and scrolling rows) so repeated borders
+        // emit shared `<g>` wrappers and merged horizontal/vertical `<path>` strokes.
+        let mut interval_counts: HashMap<(u32, u32), usize> = HashMap::new();
         for te in &self.text_elements {
-            s.push_str(&te.to_svg_string(
-                &color_classes,
+            if te.y_animation.is_some() {
+                continue;
+            }
+            for tspan in &te.tspans {
+                if !tspan.is_box && !is_static(tspan.start_ms, tspan.end_ms, total_ms) {
+                    *interval_counts
+                        .entry((tspan.start_ms, tspan.end_ms))
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        let mut static_by_y: BTreeMap<u32, Vec<&TSpan>> = BTreeMap::new();
+        let mut singleton_by_y: BTreeMap<u32, Vec<&TSpan>> = BTreeMap::new();
+        let mut grouped_by_interval: BTreeMap<(u32, u32), BTreeMap<u32, Vec<&TSpan>>> =
+            BTreeMap::new();
+        // Non-scrolling box tspans grouped by `(is_static, start_ms, end_ms)` -> `(y, &TSpan)`.
+        let mut box_by_interval: BoxIntervalMap<'_> = BTreeMap::new();
+        let mut scrolling_text_elements: Vec<&TextElement> = Vec::new();
+
+        for te in &self.text_elements {
+            if te.y_animation.is_some() {
+                scrolling_text_elements.push(te);
+                continue;
+            }
+            for tspan in &te.tspans {
+                if tspan.is_box {
+                    let st = is_static(tspan.start_ms, tspan.end_ms, total_ms);
+                    let key = if st {
+                        (true, 0, total_ms)
+                    } else {
+                        (false, tspan.start_ms, tspan.end_ms)
+                    };
+                    box_by_interval.entry(key).or_default().push((te.y, tspan));
+                } else if is_static(tspan.start_ms, tspan.end_ms, total_ms) {
+                    static_by_y.entry(te.y).or_default().push(tspan);
+                } else if interval_counts
+                    .get(&(tspan.start_ms, tspan.end_ms))
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2
+                {
+                    grouped_by_interval
+                        .entry((tspan.start_ms, tspan.end_ms))
+                        .or_default()
+                        .entry(te.y)
+                        .or_default()
+                        .push(tspan);
+                } else {
+                    singleton_by_y.entry(te.y).or_default().push(tspan);
+                }
+            }
+        }
+
+        for (y, mut tspans) in static_by_y {
+            tspans.sort_by(|a, b| {
+                a.x_coords[0]
+                    .partial_cmp(&b.x_coords[0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let _ = write!(s, r#"<text y="{y}">"#);
+            for tspan in tspans {
+                tspan.write_svg(
+                    &mut s,
+                    &color_classes,
+                    0,
+                    total_ms,
+                    total_ms,
+                    self.letter_spacing,
+                    most_common_text_color,
+                    false,
+                );
+            }
+            s.push_str("</text>");
+        }
+
+        for (y, mut tspans) in singleton_by_y {
+            tspans.sort_by(|a, b| {
+                a.x_coords[0]
+                    .partial_cmp(&b.x_coords[0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if tspans.len() == 1 {
+                let t = tspans[0];
+                let _ = write!(s, r#"<text y="{y}" class="h">"#);
+                write_visibility_set(&mut s, t.start_ms, t.end_ms, total_ms);
+                t.write_svg(
+                    &mut s,
+                    &color_classes,
+                    t.start_ms,
+                    t.end_ms,
+                    total_ms,
+                    self.letter_spacing,
+                    most_common_text_color,
+                    false,
+                );
+                s.push_str("</text>");
+            } else {
+                let _ = write!(s, r#"<text y="{y}">"#);
+                for tspan in tspans {
+                    tspan.write_svg(
+                        &mut s,
+                        &color_classes,
+                        0,
+                        total_ms,
+                        total_ms,
+                        self.letter_spacing,
+                        most_common_text_color,
+                        false,
+                    );
+                }
+                s.push_str("</text>");
+            }
+        }
+
+        for ((start_ms, end_ms), rows_map) in grouped_by_interval {
+            s.push_str(r#"<g class="h">"#);
+            write_visibility_set(&mut s, start_ms, end_ms, total_ms);
+            for (y, mut tspans) in rows_map {
+                tspans.sort_by(|a, b| {
+                    a.x_coords[0]
+                        .partial_cmp(&b.x_coords[0])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let _ = write!(s, r#"<text y="{y}">"#);
+                for tspan in tspans {
+                    tspan.write_svg(
+                        &mut s,
+                        &color_classes,
+                        start_ms,
+                        end_ms,
+                        total_ms,
+                        self.letter_spacing,
+                        most_common_text_color,
+                        false,
+                    );
+                }
+                s.push_str("</text>");
+            }
+            s.push_str("</g>");
+        }
+
+        // Emit coalesced non-scrolling box-drawing groups.
+        for ((is_st, start_ms, end_ms), items) in box_by_interval {
+            write_coalesced_box_group(
+                &mut s,
+                &items,
+                is_st,
+                start_ms,
+                end_ms,
                 total_ms,
+                &color_classes,
                 self.letter_spacing,
                 most_common_text_color,
-            ));
+            );
+        }
+
+        // Emit scrolling text elements (coalescing box shapes per scrolling row when present).
+        for te in scrolling_text_elements {
+            if te.tspans.iter().any(|t| t.is_box) {
+                write_scrolling_text_element_coalesced(
+                    &mut s,
+                    te,
+                    &color_classes,
+                    total_ms,
+                    self.letter_spacing,
+                    most_common_text_color,
+                );
+            } else {
+                te.write_svg(
+                    &mut s,
+                    &color_classes,
+                    total_ms,
+                    self.letter_spacing,
+                    most_common_text_color,
+                );
+            }
         }
 
         // Cursor rects
@@ -2556,44 +3418,51 @@ pub fn group_text_elements_by_row_and_time(elements: &mut Vec<TextElement>) {
 }
 
 pub fn optimize_bg_rect_scroll(bg_rects: &mut Vec<BgRect>) {
+    if bg_rects.len() < 2 {
+        return;
+    }
     bg_rects.sort_by_key(|r| r.start_ms);
 
-    let mut i = 0;
-    while i < bg_rects.len() {
-        let mut merged = false;
-        for j in (i + 1)..bg_rects.len() {
-            if bg_rects[i].x == bg_rects[j].x
-                && bg_rects[i].w == bg_rects[j].w
-                && bg_rects[i].h == bg_rects[j].h
-                && bg_rects[i].fill == bg_rects[j].fill
-                && bg_rects[i].clip_path == bg_rects[j].clip_path
-                && bg_rects[i].end_ms == bg_rects[j].start_ms
-            {
-                let r2_y = bg_rects[j].y;
-                let r2_start = bg_rects[j].start_ms;
-                let r2_end = bg_rects[j].end_ms;
+    let mut out: Vec<BgRect> = Vec::with_capacity(bg_rects.len());
+    // Key: (x, w, h, fill, end_ms) -> FIFO indices in `out` ready to chain on `start_ms == end_ms`.
+    let mut by_end: HashMap<BgScrollKey, VecDeque<usize>> =
+        HashMap::with_capacity(bg_rects.len().min(65536));
 
-                let r1 = &mut bg_rects[i];
-                r1.end_ms = r2_end;
-                if let Some(ref mut anim) = r1.y_animation {
-                    anim.segments.push((r2_y, r2_start));
-                    anim.dur_ms = r2_end - anim.begin_ms;
-                } else {
-                    r1.y_animation = Some(YAnimation {
-                        begin_ms: r1.start_ms,
-                        segments: vec![(r1.y, r1.start_ms), (r2_y, r2_start)],
-                        dur_ms: r2_end - r1.start_ms,
-                    });
-                }
-                bg_rects.remove(j);
-                merged = true;
-                break;
+    for rect in std::mem::take(bg_rects) {
+        let lookup_key = (rect.x, rect.w, rect.h, rect.fill, rect.start_ms);
+        let matched_idx = by_end.get_mut(&lookup_key).and_then(|bucket| {
+            let pos = bucket
+                .iter()
+                .position(|&idx| out[idx].clip_path == rect.clip_path)?;
+            bucket.remove(pos)
+        });
+
+        if let Some(idx) = matched_idx {
+            let r1 = &mut out[idx];
+            r1.end_ms = rect.end_ms;
+            if let Some(ref mut anim) = r1.y_animation {
+                anim.segments.push((rect.y, rect.start_ms));
+                anim.dur_ms = rect.end_ms - anim.begin_ms;
+            } else {
+                r1.y_animation = Some(YAnimation {
+                    begin_ms: r1.start_ms,
+                    segments: vec![(r1.y, r1.start_ms), (rect.y, rect.start_ms)],
+                    dur_ms: rect.end_ms - r1.start_ms,
+                });
             }
-        }
-        if !merged {
-            i += 1;
+            by_end
+                .entry((r1.x, r1.w, r1.h, r1.fill, r1.end_ms))
+                .or_default()
+                .push_back(idx);
+        } else {
+            let idx = out.len();
+            let end_key = (rect.x, rect.w, rect.h, rect.fill, rect.end_ms);
+            out.push(rect);
+            by_end.entry(end_key).or_default().push_back(idx);
         }
     }
+
+    *bg_rects = out;
 }
 
 pub fn optimize_bg_rects(bg_rects: &mut Vec<BgRect>) {
@@ -2630,49 +3499,70 @@ pub fn optimize_bg_rects(bg_rects: &mut Vec<BgRect>) {
 }
 
 pub fn optimize_rows(elements: &mut Vec<TextElement>) {
+    if elements.len() < 2 {
+        return;
+    }
     elements.sort_by_key(|e| e.start_ms);
 
-    let mut i = 0;
-    while i < elements.len() {
-        let mut merged = false;
-        for j in (i + 1)..elements.len() {
-            if elements[i].content_equals(&elements[j])
-                && elements[i].end_ms == elements[j].start_ms
-            {
-                let el2_y = elements[j].y;
-                let el2_start = elements[j].start_ms;
-                let el2_end = elements[j].end_ms;
+    let mut out: Vec<TextElement> = Vec::with_capacity(elements.len());
+    // Key: (content_hash, end_ms) -> FIFO indices in `out` ready to chain on `start_ms == end_ms`.
+    let mut by_end: HashMap<(u64, u32), VecDeque<usize>> =
+        HashMap::with_capacity(elements.len().min(65536));
 
-                let el1 = &mut elements[i];
-                let el1_old_end = el1.end_ms;
-                el1.end_ms = el2_end;
-
-                // Extend end_ms of any tspans that were active at the end of the previous phase
-                for tspan in &mut el1.tspans {
-                    if tspan.end_ms == el1_old_end {
-                        tspan.end_ms = el2_end;
-                    }
-                }
-
-                if let Some(ref mut anim) = el1.y_animation {
-                    anim.segments.push((el2_y, el2_start));
-                    anim.dur_ms = el2_end - anim.begin_ms;
-                } else {
-                    el1.y_animation = Some(YAnimation {
-                        begin_ms: el1.start_ms,
-                        segments: vec![(el1.y, el1.start_ms), (el2_y, el2_start)],
-                        dur_ms: el2_end - el1.start_ms,
-                    });
-                }
-                elements.remove(j);
-                merged = true;
-                break;
-            }
+    for el in std::mem::take(elements) {
+        // Skip y-animation chaining for tiny 1–2 char elements (e.g. coincidental lone
+        // digits or spaces): an `<animate attributeName="y"/>` tag (~140 B) costs far more
+        // than letting those tiny spans merge into interval `<g>` groups (~25 B each).
+        let visible_chars: usize = el
+            .tspans
+            .iter()
+            .map(|t| t.text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        let has_box = el.tspans.iter().any(|t| t.is_box);
+        if visible_chars < 3 && !has_box {
+            out.push(el);
+            continue;
         }
-        if !merged {
-            i += 1;
+
+        let h = el.content_hash();
+        let matched_idx = by_end.get_mut(&(h, el.start_ms)).and_then(|bucket| {
+            let pos = bucket
+                .iter()
+                .position(|&idx| out[idx].content_equals(&el))?;
+            bucket.remove(pos)
+        });
+
+        if let Some(idx) = matched_idx {
+            let el1 = &mut out[idx];
+            let el1_old_end = el1.end_ms;
+            el1.end_ms = el.end_ms;
+
+            for tspan in &mut el1.tspans {
+                if tspan.end_ms == el1_old_end {
+                    tspan.end_ms = el.end_ms;
+                }
+            }
+
+            if let Some(ref mut anim) = el1.y_animation {
+                anim.segments.push((el.y, el.start_ms));
+                anim.dur_ms = el.end_ms - anim.begin_ms;
+            } else {
+                el1.y_animation = Some(YAnimation {
+                    begin_ms: el1.start_ms,
+                    segments: vec![(el1.y, el1.start_ms), (el.y, el.start_ms)],
+                    dur_ms: el.end_ms - el1.start_ms,
+                });
+            }
+            by_end.entry((h, el1.end_ms)).or_default().push_back(idx);
+        } else {
+            let idx = out.len();
+            let end_ms = el.end_ms;
+            out.push(el);
+            by_end.entry((h, end_ms)).or_default().push_back(idx);
         }
     }
+
+    *elements = out;
 }
 pub fn group_text_elements_final(elements: &mut Vec<TextElement>) {
     if elements.is_empty() {
@@ -2740,17 +3630,15 @@ pub fn append_newlines_to_final_tspans(elements: &mut [TextElement]) {
             let start = boundaries[i];
             let end = boundaries[i + 1];
 
-            // Find all tspans active in this interval [start, end)
-            let mut active_indices = Vec::new();
-            for (idx, tspan) in te.tspans.iter().enumerate() {
-                if tspan.start_ms <= start && tspan.end_ms >= end {
-                    active_indices.push(idx);
-                }
-            }
-
-            // Since tspans are sorted by x_coords[0] ascending, the last active tspan index
-            // is the rightmost one.
-            if let Some(&max_idx) = active_indices.last() {
+            // Since tspans are sorted by x_coords[0] ascending, scanning in reverse finds
+            // the rightmost active tspan in O(1) extra memory.
+            if let Some((max_idx, _)) = te
+                .tspans
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, tspan)| tspan.start_ms <= start && tspan.end_ms >= end)
+            {
                 final_indices.insert(max_idx);
             }
         }
@@ -2764,6 +3652,17 @@ pub fn append_newlines_to_final_tspans(elements: &mut [TextElement]) {
 
 fn render_from_frames(
     frames: &[RawFrame],
+    cfg: ViewportConfig,
+    opts: &SvgOptions,
+    start_time: std::time::Instant,
+) -> Result<String> {
+    render_from_frames_with_meta(frames, frames.len(), None, cfg, opts, start_time)
+}
+
+fn render_from_frames_with_meta(
+    frames: &[RawFrame],
+    reported_total_frames: usize,
+    last_t_ms_override: Option<u32>,
     cfg: ViewportConfig,
     opts: &SvgOptions,
     start_time: std::time::Instant,
@@ -2795,8 +3694,9 @@ fn render_from_frames(
         frames
     };
 
-    // Total animation duration.
-    let last_t_ms = frames.last().map(|f| f.t_ms).unwrap_or(0);
+    // Total animation duration (preserve exact duration even if trailing frames were deduplicated).
+    let last_t_ms =
+        last_t_ms_override.unwrap_or_else(|| frames.last().map(|f| f.t_ms).unwrap_or(0));
     let frame_ms = if cfg.framerate > 0 {
         1000 / cfg.framerate.max(1)
     } else {
@@ -2805,60 +3705,110 @@ fn render_from_frames(
     let total_ms = (last_t_ms + frame_ms).max(1);
     let total_s = total_ms as f32 / 1000.0;
 
-    let cols = frames[0].cols;
-    let rows = frames[0].rows;
-    let num_cells = cols as usize * rows as usize;
+    // Deduplicate consecutive visually-identical frames so neither cell diffing nor font
+    // scanning wastes work on idle periods.
+    let mut unique_frames: Vec<&RawFrame> = Vec::with_capacity(frames.len());
+    for frame in frames {
+        if let Some(&prev) = unique_frames.last()
+            && frame.is_visually_identical(prev)
+        {
+            continue;
+        }
+        unique_frames.push(frame);
+    }
 
-    // Build cell spans: track when each cell changes across frames.
+    let cols = unique_frames[0].cols;
+    let rows = unique_frames[0].rows;
+    let cols_usize = cols as usize;
+    let rows_usize = rows as usize;
+    let num_cells = cols_usize * rows_usize;
+
+    // Build cell spans: track when each cell changes across frames without allocating
+    // per-frame `Vec<CellVisual>` copies for unchanged cells.
     let mut cell_spans: Vec<CellSpan> = Vec::new();
     let mut current: Vec<(CellVisual, u32, [u8; 3])> = Vec::with_capacity(num_cells);
 
     // Initialize with first frame.
-    let first_visuals = get_frame_visuals(&frames[0]);
+    let first_visuals = get_frame_visuals(unique_frames[0]);
     for visual in first_visuals {
-        current.push((visual, frames[0].t_ms, frames[0].default_bg));
+        current.push((visual, unique_frames[0].t_ms, unique_frames[0].default_bg));
     }
 
-    // Process subsequent frames.
-    for frame in frames.iter().skip(1) {
-        let frame_visuals = get_frame_visuals(frame);
-        for idx in 0..num_cells {
-            let new_visual = frame_visuals[idx].clone();
-            let (ref old_visual, start_ms, old_default_bg) = current[idx];
-            if *old_visual != new_visual
-                || (old_visual.bg == old_default_bg
-                    && new_visual.bg == frame.default_bg
-                    && old_default_bg != frame.default_bg)
-            {
-                if !old_visual.is_blank(old_default_bg) {
-                    let row = (idx / cols as usize) as u16;
-                    let col = (idx % cols as usize) as u16;
-                    cell_spans.push(CellSpan {
-                        row,
-                        col,
-                        start_ms,
-                        end_ms: frame.t_ms,
-                        visual: old_visual.clone(),
-                        default_bg: old_default_bg,
-                    });
+    // Process subsequent visually distinct frames in-place.
+    for &frame in unique_frames.iter().skip(1) {
+        let default_bg = frame.default_bg;
+        for r in 0..rows_usize {
+            let row_off = r * cols_usize;
+            let mut last_active: Option<usize> = None;
+            for c in (0..cols_usize).rev() {
+                let cell = &frame.cells[row_off + c];
+                if !cell.text.is_empty() || cell.bg != default_bg {
+                    last_active = Some(c);
+                    break;
                 }
-                current[idx] = (new_visual, frame.t_ms, frame.default_bg);
+            }
+
+            let mut prev_is_wide = false;
+            for c in 0..cols_usize {
+                let idx = row_off + c;
+                let cell = &frame.cells[idx];
+                let (fg, bg) = effective_colors(cell);
+                let eff_text: &str = if cell.text.is_empty()
+                    && last_active.is_some_and(|la| c <= la)
+                    && !prev_is_wide
+                {
+                    " "
+                } else {
+                    cell.text.as_str()
+                };
+                prev_is_wide = !cell.text.is_ascii()
+                    && cell.text.chars().next().map(is_wide_char).unwrap_or(false);
+
+                let (ref old_visual, start_ms, old_default_bg) = current[idx];
+                let visual_changed = old_visual.fg != fg
+                    || old_visual.bg != bg
+                    || old_visual.flags != cell.flags
+                    || old_visual.text.as_str() != eff_text;
+                let default_bg_changed = old_visual.bg == old_default_bg
+                    && bg == default_bg
+                    && old_default_bg != default_bg;
+
+                if visual_changed || default_bg_changed {
+                    let new_visual = CellVisual {
+                        text: eff_text.to_string(),
+                        fg,
+                        bg,
+                        flags: cell.flags,
+                    };
+                    let (old_visual, _, _) =
+                        std::mem::replace(&mut current[idx], (new_visual, frame.t_ms, default_bg));
+                    if !old_visual.is_blank(old_default_bg) {
+                        cell_spans.push(CellSpan {
+                            row: r as u16,
+                            col: c as u16,
+                            start_ms,
+                            end_ms: frame.t_ms,
+                            visual: old_visual,
+                            default_bg: old_default_bg,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // Flush remaining spans.
-    for (idx, (visual, start_ms, default_bg)) in current.iter().enumerate().take(num_cells) {
-        if !visual.is_blank(*default_bg) {
-            let row = (idx / cols as usize) as u16;
-            let col = (idx % cols as usize) as u16;
+    // Flush remaining spans (move out of `current` instead of cloning).
+    for (idx, (visual, start_ms, default_bg)) in current.into_iter().enumerate().take(num_cells) {
+        if !visual.is_blank(default_bg) {
+            let row = (idx / cols_usize) as u16;
+            let col = (idx % cols_usize) as u16;
             cell_spans.push(CellSpan {
                 row,
                 col,
-                start_ms: *start_ms,
+                start_ms,
                 end_ms: total_ms,
-                visual: visual.clone(),
-                default_bg: *default_bg,
+                visual,
+                default_bg,
             });
         }
     }
@@ -2866,34 +3816,40 @@ fn render_from_frames(
     cell_spans.retain(|s| s.start_ms != s.end_ms);
 
     // Split cell spans row-by-row to align typing transitions and avoid overlapping lifetimes.
+    let mut by_row: Vec<Vec<CellSpan>> = (0..rows_usize).map(|_| Vec::new()).collect();
+    for span in cell_spans {
+        if (span.row as usize) < rows_usize {
+            by_row[span.row as usize].push(span);
+        }
+    }
+
     let mut split_cell_spans = Vec::new();
-    for r in 0..rows {
-        // Find spans on this row
-        let mut row_spans: Vec<CellSpan> =
-            cell_spans.iter().filter(|s| s.row == r).cloned().collect();
+    for mut row_spans in by_row {
         if row_spans.is_empty() {
             continue;
         }
-
-        // Group by end_ms
         row_spans.sort_by_key(|s| s.end_ms);
 
-        let mut i = 0;
-        while i < row_spans.len() {
-            let end = row_spans[i].end_ms;
-            let mut group = Vec::new();
-            while i < row_spans.len() && row_spans[i].end_ms == end {
-                group.push(row_spans[i].clone());
-                i += 1;
+        // Drain row_spans in end_ms groups in-place with minimal clones.
+        let mut iter = row_spans.into_iter().peekable();
+        let mut group = Vec::new();
+        while let Some(first) = iter.next() {
+            let end = first.end_ms;
+            let mut max_start = first.start_ms;
+            group.clear();
+            group.push(first);
+            while let Some(next) = iter.peek() {
+                if next.end_ms != end {
+                    break;
+                }
+                let s = iter.next().unwrap();
+                if s.start_ms > max_start {
+                    max_start = s.start_ms;
+                }
+                group.push(s);
             }
-
-            // Find the max start_ms in this group
-            let max_start = group.iter().map(|s| s.start_ms).max().unwrap_or(0);
-
-            // Split the spans in this group at max_start
-            for span in group {
+            for span in group.drain(..) {
                 if span.start_ms < max_start {
-                    // Split into [start_ms, max_start] and [max_start, end_ms]
                     split_cell_spans.push(CellSpan {
                         row: span.row,
                         col: span.col,
@@ -2907,7 +3863,7 @@ fn render_from_frames(
                         col: span.col,
                         start_ms: max_start,
                         end_ms: span.end_ms,
-                        visual: span.visual.clone(),
+                        visual: span.visual,
                         default_bg: span.default_bg,
                     });
                 } else {
@@ -2922,7 +3878,7 @@ fn render_from_frames(
     let mut cursor_spans: Vec<CursorSpan> = Vec::new();
     let mut cur_cursor: Option<(u16, u16, u32, [u8; 3])> = None;
 
-    for frame in frames.iter() {
+    for &frame in &unique_frames {
         let cc = frame.cursor_color.unwrap_or(frame.default_fg);
         match (cur_cursor, frame.cursor) {
             (None, Some((cx, cy))) => {
@@ -2970,7 +3926,7 @@ fn render_from_frames(
     let mut mouse_spans: Vec<MouseSpan> = Vec::new();
     let mut cur_mouse: Option<(f32, f32, crate::recording::MouseState, u32)> = None;
 
-    for frame in frames.iter() {
+    for &frame in &unique_frames {
         match (cur_mouse, frame.mouse_cursor) {
             (None, Some((col, row, state))) => {
                 cur_mouse = Some((col, row, state, frame.t_ms));
@@ -3040,7 +3996,14 @@ fn render_from_frames(
         && let Ok(loaded) = load_font_family(Some(path))
     {
         let primary = &loaded.font_set.fonts[loaded.font_set.regular[0]];
-        font_family = format!("'{}', {}", primary.family_name, font_family);
+        let primary_quoted = format!("'{}'", primary.family_name);
+        let already_first = font_family
+            .split(',')
+            .next()
+            .is_some_and(|first| first.trim().eq_ignore_ascii_case(&primary_quoted));
+        if !already_first {
+            font_family = format!("{}, {}", primary_quoted, font_family);
+        }
     }
 
     let cell_w = cfg.cell_width_px.max(1);
@@ -3246,10 +4209,10 @@ fn render_from_frames(
             start_ms: 0,
             end_ms: total_ms,
         });
-    } else if !frames.is_empty() {
-        let mut current_title = frames[0].title.as_deref().map(|s| s.to_string());
+    } else if !unique_frames.is_empty() {
+        let mut current_title = unique_frames[0].title.as_deref().map(|s| s.to_string());
         let mut start_ms = 0u32;
-        for frame in frames.iter().skip(1) {
+        for &frame in unique_frames.iter().skip(1) {
             let frame_title = frame.title.as_deref().map(|s| s.to_string());
             if frame_title != current_title {
                 let end_ms = frame.t_ms;
@@ -3284,13 +4247,13 @@ fn render_from_frames(
         font_family,
         font_size: opts.font_size,
         letter_spacing: letter_spacing_svg,
-        style_block: generate_style_block(frames, opts)?,
+        style_block: generate_style_block(&unique_frames, opts)?,
         canvas_bg: cfg.frame_style.margin_fill,
         frame_bg_x: cfg.frame_x,
         frame_bg_y: cfg.frame_y,
         frame_bg_w: cfg.frame_w,
         frame_bg_h: cfg.frame_h,
-        frame_bg_fill: frames[0].default_bg,
+        frame_bg_fill: unique_frames[0].default_bg,
         frame_clip_path: if cfg.frame_style.border_radius_px > 0 {
             Some((
                 cfg.frame_x,
@@ -3311,7 +4274,7 @@ fn render_from_frames(
         cols: cols as u32,
         rows: rows as u32,
         framerate: cfg.framerate,
-        total_frames: frames.len(),
+        total_frames: reported_total_frames,
         render_time_ms: start_time.elapsed().as_millis(),
         bg_rects,
         text_elements,
@@ -3335,11 +4298,27 @@ fn run_svg_stream_worker(
 ) -> Result<()> {
     let start_time = std::time::Instant::now();
     let mut frames: Vec<RawFrame> = Vec::new();
+    let mut total_received = 0usize;
+    let mut last_t_ms = 0u32;
     while let Ok(frame) = rx.recv() {
+        total_received += 1;
+        last_t_ms = frame.t_ms;
+        if let Some(prev) = frames.last()
+            && frame.is_visually_identical(prev)
+        {
+            continue;
+        }
         frames.push(frame);
     }
 
-    let s = render_from_frames(&frames, cfg, &opts, start_time)?;
+    let s = render_from_frames_with_meta(
+        &frames,
+        total_received,
+        (total_received > 0).then_some(last_t_ms),
+        cfg,
+        &opts,
+        start_time,
+    )?;
 
     let is_svgz = out
         .extension()
@@ -3352,7 +4331,7 @@ fn run_svg_stream_worker(
     }
     let mut file = File::create(&out).with_context(|| format!("create {}", out.display()))?;
     if is_svgz {
-        let mut encoder = GzEncoder::new(file, Compression::best());
+        let mut encoder = GzEncoder::new(file, Compression::default());
         encoder
             .write_all(s.as_bytes())
             .with_context(|| format!("writing gzipped {}", out.display()))?;

@@ -137,10 +137,8 @@ pub fn render_recording(rec: &Recording, backend: RendererBackend, output: PathB
         output,
     )?;
 
-    for i in 0..rec.frames.len() {
-        let frame = rec
-            .reconstruct(i)
-            .ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
+    for (i, frame) in rec.reconstruct_iter().enumerate() {
+        let frame = frame.ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
         if renderer.tx.send(frame).is_err() {
             break;
         }

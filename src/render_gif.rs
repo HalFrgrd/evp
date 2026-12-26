@@ -9,6 +9,7 @@
 
 use std::{
     collections::HashMap,
+    io::BufWriter,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
 };
@@ -62,8 +63,308 @@ struct GlyphBitmap {
     offset_y: i32,
     width: u32,
     height: u32,
-    /// Per-pixel coverage in row-major order [height × width].
-    pixels: Vec<f32>,
+    /// Per-pixel coverage quantized to `0..=255` in row-major order [height × width].
+    pixels: Vec<u8>,
+}
+
+/// Half-open pixel rectangle `[min_x, max_x) × [min_y, max_y)`.
+#[derive(Clone, Copy, Debug)]
+struct PixelRect {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl PixelRect {
+    #[inline]
+    fn union_into(dst: &mut Option<Self>, x: u32, y: u32, w: u32, h: u32, cw: u32, ch: u32) {
+        if w == 0 || h == 0 || x >= cw || y >= ch {
+            return;
+        }
+        let max_x = x.saturating_add(w).min(cw);
+        let max_y = y.saturating_add(h).min(ch);
+        if max_x <= x || max_y <= y {
+            return;
+        }
+        match dst {
+            Some(r) => {
+                r.min_x = r.min_x.min(x);
+                r.min_y = r.min_y.min(y);
+                r.max_x = r.max_x.max(max_x);
+                r.max_y = r.max_y.max(max_y);
+            }
+            None => {
+                *dst = Some(Self {
+                    min_x: x,
+                    min_y: y,
+                    max_x,
+                    max_y,
+                });
+            }
+        }
+    }
+}
+
+/// Cropped GIF sub-frame buffered until the next distinct frame determines its delay.
+struct PendingGifFrame {
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+    t_ms: u32,
+    transparent: Option<u8>,
+    local_palette: Option<Vec<u8>>,
+}
+
+/// O(1) direct-indexed glyph cache for printable ASCII (`0x20..=0x7E`) across the
+/// 4 bold/italic primary style combinations, bypassing `select_for_char` and `HashMap`
+/// hashing for the common case.
+struct AsciiGlyphCache {
+    /// `[style_bucket][ascii - 0x20]`: `None` = not yet populated, `Some(bm_opt)` = cached.
+    entries: [[Option<Option<GlyphBitmap>>; 95]; 4],
+}
+
+impl AsciiGlyphCache {
+    fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(
+        &mut self,
+        style_bucket: usize,
+        ascii_byte: u8,
+        flags: u8,
+        font_set: &FontSet,
+        scale: PxScale,
+    ) -> Option<&GlyphBitmap> {
+        let slot = &mut self.entries[style_bucket][(ascii_byte - 0x20) as usize];
+        if slot.is_none() {
+            let ch = ascii_byte as char;
+            let (_, font) = font_set.select_for_char(flags, ch);
+            let glyph_id = font.glyph_id(ch);
+            let glyph: Glyph = glyph_id.with_scale(scale);
+            *slot = Some(font.outline_glyph(glyph).map(|outline| {
+                let bounds = outline.px_bounds();
+                let w = bounds.width().round() as u32;
+                let h = bounds.height().round() as u32;
+                let mut pixels = vec![0u8; (w * h) as usize];
+                outline.draw(|gx, gy, coverage| {
+                    let i = (gy * w + gx) as usize;
+                    if i < pixels.len() {
+                        let q = (coverage * 5.0 + 0.5).clamp(0.0, 5.0) as u8;
+                        pixels[i] = q * 51;
+                    }
+                });
+                GlyphBitmap {
+                    offset_x: bounds.min.x.round() as i32,
+                    offset_y: bounds.min.y.round() as i32,
+                    width: w,
+                    height: h,
+                    pixels,
+                }
+            }));
+        }
+        slot.as_ref().and_then(|opt| opt.as_ref())
+    }
+}
+
+/// If `pixels` uses at most 128 distinct palette entries (including transparency) and is
+/// large enough that the smaller LZW `min_code_size` outweighs the local color table bytes,
+/// remaps `pixels` in-place and returns `(Some(local_palette), remapped_transparent_idx)`.
+fn try_compact_local_palette(
+    pixels: &mut [u8],
+    has_transparent_flag: bool,
+    global_palette: &[[u8; 3]; 256],
+) -> (Option<Vec<u8>>, Option<u8>) {
+    // Smallest possible LCT (4 colors, saved_bits=6) needs at least (4 * 400) / 6 = 266 pixels.
+    if pixels.len() < 266 {
+        return (
+            None,
+            has_transparent_flag.then_some(TRANSPARENT_COLOR_INDEX),
+        );
+    }
+
+    let mut remap = [u8::MAX; 256];
+    let mut local_rgb = [0u8; 128 * 3];
+    let mut unique = 0usize;
+    let mut saw_transparent = false;
+
+    for &px in pixels.iter() {
+        if has_transparent_flag && px == TRANSPARENT_COLOR_INDEX {
+            saw_transparent = true;
+            continue;
+        }
+        let slot = &mut remap[px as usize];
+        if *slot == u8::MAX {
+            if unique >= 128 {
+                return (
+                    None,
+                    has_transparent_flag.then_some(TRANSPARENT_COLOR_INDEX),
+                );
+            }
+            *slot = unique as u8;
+            let rgb = global_palette[px as usize];
+            local_rgb[unique * 3] = rgb[0];
+            local_rgb[unique * 3 + 1] = rgb[1];
+            local_rgb[unique * 3 + 2] = rgb[2];
+            unique += 1;
+        }
+    }
+
+    let total_slots = unique + usize::from(saw_transparent);
+    if total_slots == 0 || total_slots > 128 {
+        return (
+            None,
+            has_transparent_flag.then_some(TRANSPARENT_COLOR_INDEX),
+        );
+    }
+
+    let table_len = total_slots.next_power_of_two().max(4);
+    let bits = table_len.trailing_zeros() as usize; // 2..=7
+    let saved_bits = 8 - bits;
+    let min_pixels = (table_len * 400) / saved_bits;
+    if pixels.len() < min_pixels {
+        return (
+            None,
+            has_transparent_flag.then_some(TRANSPARENT_COLOR_INDEX),
+        );
+    }
+
+    let trans_idx = saw_transparent.then_some(unique as u8);
+    if let Some(t_idx) = trans_idx {
+        for p in pixels.iter_mut() {
+            *p = if *p == TRANSPARENT_COLOR_INDEX {
+                t_idx
+            } else {
+                remap[*p as usize]
+            };
+        }
+    } else {
+        for p in pixels.iter_mut() {
+            *p = remap[*p as usize];
+        }
+    }
+
+    let mut pal = vec![0u8; table_len * 3];
+    pal[..unique * 3].copy_from_slice(&local_rgb[..unique * 3]);
+    (Some(pal), trans_idx)
+}
+
+/// Direct-mapped L2-resident exact cache + lazy 6-bit-per-channel (`64×64×64`) blend LUT
+/// in front of SIMD-friendly 255-entry Euclidean RGB matching.
+///
+/// - [`find`] is 100% bit-exact for solid cell colours, theme colours, shadows, and window bars.
+/// - [`find_blended`] uses the lazy `64×64×64` LUT (max channel quantization ±1.5/255, far
+///   finer than a 256-colour palette step) for O(1) anti-aliased edge pixel blending without
+///   cache thrashing on truecolour stress workloads.
+struct PaletteLookup {
+    palette: [[u8; 3]; 256],
+    /// Structure-of-Arrays channel tables (entry 255 padded to far-away sentinel) for
+    /// auto-vectorized nearest-colour scans on cache misses.
+    pr: [i16; 256],
+    pg: [i16; 256],
+    pb: [i16; 256],
+    keys: Vec<u32>,
+    vals: Vec<u8>,
+    /// Lazy 64×64×64 RGB lookup table (`u8::MAX` = unpopulated) for anti-aliased blending.
+    lut6: Vec<u8>,
+}
+
+impl PaletteLookup {
+    const CACHE_LEN: usize = 16384;
+    const CACHE_MASK: usize = Self::CACHE_LEN - 1;
+
+    fn new(palette: [[u8; 3]; 256]) -> Self {
+        let mut pr = [0i16; 256];
+        let mut pg = [0i16; 256];
+        let mut pb = [0i16; 256];
+        for i in 0..TRANSPARENT_COLOR_INDEX as usize {
+            pr[i] = palette[i][0] as i16;
+            pg[i] = palette[i][1] as i16;
+            pb[i] = palette[i][2] as i16;
+        }
+        // Index 255 is transparency; place far away so a fixed 256-lane SIMD loop never picks it.
+        pr[TRANSPARENT_COLOR_INDEX as usize] = 10000;
+        pg[TRANSPARENT_COLOR_INDEX as usize] = 10000;
+        pb[TRANSPARENT_COLOR_INDEX as usize] = 10000;
+        Self {
+            palette,
+            pr,
+            pg,
+            pb,
+            keys: vec![u32::MAX; Self::CACHE_LEN],
+            vals: vec![0; Self::CACHE_LEN],
+            lut6: vec![u8::MAX; 64 * 64 * 64],
+        }
+    }
+
+    #[inline]
+    fn find(&mut self, color: [u8; 3]) -> u8 {
+        let key = ((color[0] as u32) << 16) | ((color[1] as u32) << 8) | (color[2] as u32);
+        let slot = ((key.wrapping_mul(0x9E37_79B1)) >> 18) as usize & Self::CACHE_MASK;
+        if self.keys[slot] == key {
+            return self.vals[slot];
+        }
+        let best = self.find_uncached(color);
+        self.keys[slot] = key;
+        self.vals[slot] = best;
+        best
+    }
+
+    #[inline]
+    fn find_blended(&mut self, color: [u8; 3]) -> u8 {
+        let r6 = (color[0] >> 2) as usize;
+        let g6 = (color[1] >> 2) as usize;
+        let b6 = (color[2] >> 2) as usize;
+        let idx = (r6 << 12) | (g6 << 6) | b6;
+        let cached = self.lut6[idx];
+        if cached != u8::MAX {
+            return cached;
+        }
+        let center = [
+            ((r6 as u8) << 2) | 2,
+            ((g6 as u8) << 2) | 2,
+            ((b6 as u8) << 2) | 2,
+        ];
+        let best = self.find_uncached(center);
+        self.lut6[idx] = best;
+        best
+    }
+
+    #[inline(never)]
+    fn find_uncached(&self, color: [u8; 3]) -> u8 {
+        let cr = color[0] as i32;
+        let cg = color[1] as i32;
+        let cb = color[2] as i32;
+
+        // Compute all 256 squared distances into a stack array so LLVM auto-vectorizes
+        // the arithmetic loop cleanly with NEON/SSE/AVX, then pick the first minimum.
+        let mut dists = [u32::MAX; 256];
+        for i in 0..256 {
+            let dr = cr - self.pr[i] as i32;
+            let dg = cg - self.pg[i] as i32;
+            let db = cb - self.pb[i] as i32;
+            dists[i] = (dr * dr + dg * dg + db * db) as u32;
+        }
+        let mut min_dist = u32::MAX;
+        let mut best_idx = 0usize;
+        for (i, &d) in dists
+            .iter()
+            .enumerate()
+            .take(TRANSPARENT_COLOR_INDEX as usize)
+        {
+            if d < min_dist {
+                min_dist = d;
+                best_idx = i;
+            }
+        }
+        best_idx as u8
+    }
 }
 
 /// Per-session glyph rasterisation cache.
@@ -196,10 +497,8 @@ pub fn render_gif(rec: &Recording, opts: &RenderOptions, out: &Path) -> Result<(
         out.to_path_buf(),
     )?;
 
-    for i in 0..rec.frames.len() {
-        let frame = rec
-            .reconstruct(i)
-            .ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
+    for (i, frame) in rec.reconstruct_iter().enumerate() {
+        let frame = frame.ok_or_else(|| anyhow!("failed to reconstruct frame {i}"))?;
         if stream.tx.send(frame).is_err() {
             break;
         }
@@ -231,6 +530,7 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         opts.letter_spacing,
     );
     let mut glyph_cache = GlyphCache::new();
+    let mut ascii_cache = AsciiGlyphCache::new();
     if opts.no_system_fonts {
         for cell in &frame.cells {
             for ch in cell.text.chars() {
@@ -256,6 +556,9 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         opts.frame_style.window_bar,
         opts.frame_style.window_shadow,
     );
+    let mut palette_lookup = PaletteLookup::new(palette);
+    let mut dirty = Vec::new();
+    let mut fallback_scales = vec![None; font_set.fonts.len()];
     let title_font_set = if let Some(ref path) = opts.window_bar_font_family {
         load_font_family(Some(path))
             .map(|l| l.font_set)
@@ -264,7 +567,7 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         font_set.clone()
     };
     let mut index_buf = vec![TRANSPARENT_COLOR_INDEX; (cfg.canvas_w * cfg.canvas_h) as usize];
-    rasterize_raw_frame_idx(
+    let _ = rasterize_raw_frame_idx(
         &mut index_buf,
         None,
         frame,
@@ -275,7 +578,10 @@ pub fn render_png_frame(frame: &RawFrame, opts: &RenderOptions, out: &Path) -> R
         baseline,
         cfg,
         &mut glyph_cache,
-        &palette,
+        &mut ascii_cache,
+        &mut palette_lookup,
+        &mut dirty,
+        &mut fallback_scales,
         opts.window_bar_title.as_deref(),
         opts.window_bar_font_size,
     );
@@ -326,6 +632,8 @@ fn run_gif_stream_worker(
         cfg.frame_style.window_shadow,
     );
 
+    let mut palette_lookup = PaletteLookup::new(palette);
+
     let mut flattened_palette = [0u8; 768];
     for (i, rgb) in palette.iter().enumerate() {
         flattened_palette[i * 3] = rgb[0];
@@ -341,17 +649,22 @@ fn run_gif_stream_worker(
         font_set.clone()
     };
 
-    let mut encoder: Option<gif::Encoder<std::fs::File>> = None;
+    let mut encoder: Option<gif::Encoder<BufWriter<std::fs::File>>> = None;
 
     let mut glyph_cache = GlyphCache::new();
+    let mut ascii_cache = AsciiGlyphCache::new();
+    let mut dirty = Vec::new();
+    let mut fallback_scales = vec![None; font_set.fonts.len()];
     let mut last_seen_t_ms = 0u32;
-    let mut pending_frame: Option<(Vec<u8>, u32)> = None;
+    let mut pending_frame: Option<PendingGifFrame> = None;
     let mut prev_frame: Option<RawFrame> = None;
+    let mut prev_dirty_rect: Option<PixelRect> = None;
     let mut frame_index = 0usize;
 
     let pixel_count = (cfg.canvas_w * cfg.canvas_h) as usize;
     let mut canvas_buf = vec![TRANSPARENT_COLOR_INDEX; pixel_count];
     let mut composited_buf = vec![TRANSPARENT_COLOR_INDEX; pixel_count];
+    let cw = cfg.canvas_w as usize;
 
     while let Ok(frame) = rx.recv() {
         if let Some(ref prev) = prev_frame
@@ -379,13 +692,20 @@ fn run_gif_stream_worker(
             }
         }
 
-        if prev_frame.is_some() {
-            canvas_buf.fill(TRANSPARENT_COLOR_INDEX);
+        if prev_frame.is_some()
+            && let Some(r) = prev_dirty_rect
+        {
+            let row_w = (r.max_x - r.min_x) as usize;
+            for y in r.min_y..r.max_y {
+                let start = y as usize * cw + r.min_x as usize;
+                canvas_buf[start..start + row_w].fill(TRANSPARENT_COLOR_INDEX);
+            }
         }
 
-        let prev_composited = prev_frame.as_ref().map(|_| composited_buf.as_slice());
+        let is_first_frame = prev_frame.is_none();
+        let prev_composited = (!is_first_frame).then_some(composited_buf.as_slice());
 
-        {
+        let dirty_rect = {
             let _rast_timer = crate::telemetry::ScopeTimer::new("gif_rasterize_frame");
             rasterize_raw_frame_idx(
                 &mut canvas_buf,
@@ -398,40 +718,164 @@ fn run_gif_stream_worker(
                 baseline,
                 cfg,
                 &mut glyph_cache,
-                &palette,
+                &mut ascii_cache,
+                &mut palette_lookup,
+                &mut dirty,
+                &mut fallback_scales,
                 opts.window_bar_title.as_deref(),
                 opts.window_bar_font_size,
-            );
-        }
-
-        for (dst, &src) in composited_buf.iter_mut().zip(canvas_buf.iter()) {
-            if src != TRANSPARENT_COLOR_INDEX {
-                *dst = src;
-            }
-        }
+            )
+        };
+        prev_dirty_rect = dirty_rect;
 
         last_seen_t_ms = frame.t_ms;
 
-        if let Some((pending_buf, pending_t_ms)) = pending_frame.take() {
+        let next_pending = if is_first_frame {
+            composited_buf.copy_from_slice(&canvas_buf);
+            let mut first_pixels = canvas_buf.clone();
+            let (local_palette, transparent) =
+                try_compact_local_palette(&mut first_pixels, false, &palette_lookup.palette);
+            Some(PendingGifFrame {
+                left: 0,
+                top: 0,
+                width: cfg.canvas_w as u16,
+                height: cfg.canvas_h as u16,
+                pixels: first_pixels,
+                t_ms: frame.t_ms,
+                transparent,
+                local_palette,
+            })
+        } else if let Some(dr) = dirty_rect {
+            const MIN_TRANSPARENT_RUN: usize = 16;
+            const MIN_ADJ_TRANSPARENT_RUN: usize = 8;
+
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+
+            for y in dr.min_y..dr.max_y {
+                let row_off = y as usize * cw;
+                let src_row =
+                    &mut canvas_buf[row_off + dr.min_x as usize..row_off + dr.max_x as usize];
+                let dst_row =
+                    &mut composited_buf[row_off + dr.min_x as usize..row_off + dr.max_x as usize];
+
+                // Track runs of unchanged opaque pixels (`src == dst`) so we only replace
+                // long unchanged runs (or runs adjacent to existing transparency) with
+                // `TRANSPARENT_COLOR_INDEX`, avoiding LZW fragmentation inside glyphs.
+                let mut same_start: Option<usize> = None;
+                let mut touched_trans_before = false;
+                let row_len = src_row.len();
+
+                for dx in 0..row_len {
+                    let src = src_row[dx];
+                    if src == TRANSPARENT_COLOR_INDEX {
+                        if let Some(start) = same_start.take()
+                            && dx - start >= MIN_ADJ_TRANSPARENT_RUN
+                        {
+                            src_row[start..dx].fill(TRANSPARENT_COLOR_INDEX);
+                        }
+                        touched_trans_before = true;
+                        continue;
+                    }
+                    let dst = dst_row[dx];
+                    if src == dst {
+                        if same_start.is_none() {
+                            same_start = Some(dx);
+                        }
+                    } else {
+                        if let Some(start) = same_start.take() {
+                            let threshold = if touched_trans_before {
+                                MIN_ADJ_TRANSPARENT_RUN
+                            } else {
+                                MIN_TRANSPARENT_RUN
+                            };
+                            if dx - start >= threshold {
+                                src_row[start..dx].fill(TRANSPARENT_COLOR_INDEX);
+                            }
+                        }
+                        touched_trans_before = false;
+                        dst_row[dx] = src;
+                        let x = dr.min_x + dx as u32;
+                        if x < min_x {
+                            min_x = x;
+                        }
+                        if x > max_x {
+                            max_x = x;
+                        }
+                        if y < min_y {
+                            min_y = y;
+                        }
+                        if y > max_y {
+                            max_y = y;
+                        }
+                    }
+                }
+                if let Some(start) = same_start {
+                    let threshold = if touched_trans_before {
+                        MIN_ADJ_TRANSPARENT_RUN
+                    } else {
+                        MIN_TRANSPARENT_RUN
+                    };
+                    if row_len - start >= threshold {
+                        src_row[start..row_len].fill(TRANSPARENT_COLOR_INDEX);
+                    }
+                }
+            }
+
+            if min_x <= max_x {
+                let sub_w = (max_x - min_x + 1) as usize;
+                let sub_h = (max_y - min_y + 1) as usize;
+                let mut sub_pixels = Vec::with_capacity(sub_w * sub_h);
+                for y in min_y..=max_y {
+                    let start = y as usize * cw + min_x as usize;
+                    sub_pixels.extend_from_slice(&canvas_buf[start..start + sub_w]);
+                }
+                let (local_palette, transparent) =
+                    try_compact_local_palette(&mut sub_pixels, true, &palette_lookup.palette);
+                Some(PendingGifFrame {
+                    left: min_x as u16,
+                    top: min_y as u16,
+                    width: sub_w as u16,
+                    height: sub_h as u16,
+                    pixels: sub_pixels,
+                    t_ms: frame.t_ms,
+                    transparent,
+                    local_palette,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        prev_frame = Some(frame);
+
+        let Some(next_sub) = next_pending else {
+            continue;
+        };
+
+        if let Some(pending) = pending_frame.take() {
             let enc = ensure_gif_encoder(&mut encoder, &out, cfg, &flattened_palette)?;
-            let delay_ms = frame.t_ms.saturating_sub(pending_t_ms);
+            let delay_ms = next_sub.t_ms.saturating_sub(pending.t_ms);
             {
                 let _write_timer = crate::telemetry::ScopeTimer::new("gif_write_frame");
-                write_gif_frame(enc, &pending_buf, delay_ms, cfg)?;
+                write_gif_frame(enc, pending, delay_ms)?;
             }
             frame_index += 1;
         }
 
-        pending_frame = Some((canvas_buf.clone(), frame.t_ms));
-        prev_frame = Some(frame);
+        pending_frame = Some(next_sub);
     }
 
-    if let Some((pending_buf, pending_t_ms)) = pending_frame.take() {
+    if let Some(pending) = pending_frame.take() {
         let enc = ensure_gif_encoder(&mut encoder, &out, cfg, &flattened_palette)?;
-        let delay_ms = last_seen_t_ms.saturating_sub(pending_t_ms).max(33);
+        let delay_ms = last_seen_t_ms.saturating_sub(pending.t_ms).max(33);
         {
             let _write_timer = crate::telemetry::ScopeTimer::new("gif_write_frame");
-            write_gif_frame(enc, &pending_buf, delay_ms, cfg)?;
+            write_gif_frame(enc, pending, delay_ms)?;
         }
         frame_index += 1;
     }
@@ -440,38 +884,26 @@ fn run_gif_stream_worker(
         return Err(anyhow!("gif renderer received no frames"));
     }
 
-    drop(encoder);
-
-    {
+    if let Some(ref mut enc) = encoder {
         let _finalize_timer = crate::telemetry::ScopeTimer::new("gif_finalize_comment");
         let elapsed_ms = start_time.elapsed().as_millis();
-        if let Ok(mut data) = std::fs::read(&out)
-            && data.last() == Some(&0x3B)
-        {
-            data.pop();
-            let comment_str =
-                format!("Created by evp | elapsed_ms={elapsed_ms} frames={frame_index}");
-            let comment_bytes = comment_str.as_bytes();
-            data.push(0x21); // Extension Introducer
-            data.push(0xFE); // Comment Label
-            let len = comment_bytes.len().min(255);
-            data.push(len as u8);
-            data.extend_from_slice(&comment_bytes[..len]);
-            data.push(0x00); // Block Terminator
-            data.push(0x3B); // Restore GIF Trailer
-            let _ = std::fs::write(&out, data);
-        }
+        let comment_str = format!("Created by evp | elapsed_ms={elapsed_ms} frames={frame_index}");
+        let comment_bytes = comment_str.as_bytes();
+        let len = comment_bytes.len().min(255);
+        let _ = enc.write_raw_extension(gif::Extension::Comment.into(), &[&comment_bytes[..len]]);
     }
+
+    drop(encoder);
 
     Ok(())
 }
 
 fn ensure_gif_encoder<'a>(
-    encoder: &'a mut Option<gif::Encoder<std::fs::File>>,
+    encoder: &'a mut Option<gif::Encoder<BufWriter<std::fs::File>>>,
     out: &Path,
     cfg: ViewportConfig,
     flattened_palette: &[u8; 768],
-) -> Result<&'a mut gif::Encoder<std::fs::File>> {
+) -> Result<&'a mut gif::Encoder<BufWriter<std::fs::File>>> {
     if encoder.is_none() {
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
@@ -479,8 +911,9 @@ fn ensure_gif_encoder<'a>(
         }
         let file =
             std::fs::File::create(out).with_context(|| format!("create {}", out.display()))?;
+        let writer = BufWriter::with_capacity(256 * 1024, file);
         let mut enc = gif::Encoder::new(
-            file,
+            writer,
             cfg.canvas_w as u16,
             cfg.canvas_h as u16,
             flattened_palette,
@@ -494,59 +927,7 @@ fn ensure_gif_encoder<'a>(
 }
 
 fn cell_is_wide(cell: &CellSnap) -> bool {
-    !cell.text.is_empty() && UnicodeWidthStr::width(cell.text.as_str()) > 1
-}
-
-fn is_cell_changed(
-    col: usize,
-    row: usize,
-    curr: &RawFrame,
-    prev: Option<&RawFrame>,
-    cfg: ViewportConfig,
-    cell_w: u32,
-    cell_h: u32,
-) -> bool {
-    let Some(prev) = prev else {
-        return true;
-    };
-
-    let idx = row * curr.cols as usize + col;
-    let prev_idx = row * prev.cols as usize + col;
-    if idx >= curr.cells.len() || prev_idx >= prev.cells.len() {
-        return true;
-    }
-    if curr.cells[idx] != prev.cells[prev_idx] {
-        return true;
-    }
-
-    let curr_cursor = curr.cursor == Some((col as u16, row as u16));
-    let prev_cursor = prev.cursor == Some((col as u16, row as u16));
-    if curr_cursor != prev_cursor {
-        return true;
-    }
-
-    for mouse in &[curr.mouse_cursor, prev.mouse_cursor] {
-        if let Some((m_col, m_row, _)) = *mouse {
-            let cx = (cfg.content_x as f32 + m_col * cell_w as f32 + cell_w as f32 / 2.0) as i32;
-            let cy = (cfg.content_y as f32 + m_row * cell_h as f32 + cell_h as f32 / 2.0) as i32;
-
-            let x_min = cx - MOUSE_RIPPLE_MAX_RADIUS;
-            let x_max = cx + MOUSE_RIPPLE_MAX_RADIUS;
-            let y_min = cy - MOUSE_RIPPLE_MAX_RADIUS;
-            let y_max = cy + MOUSE_RIPPLE_MAX_RADIUS;
-
-            let cell_x = (cfg.content_x + col as u32 * cell_w) as i32;
-            let cell_y = (cfg.content_y + row as u32 * cell_h) as i32;
-
-            let overlap_x = cell_x < x_max && cell_x + cell_w as i32 > x_min;
-            let overlap_y = cell_y < y_max && cell_y + cell_h as i32 > y_min;
-            if overlap_x && overlap_y {
-                return true;
-            }
-        }
-    }
-
-    false
+    !cell.text.is_empty() && !cell.text.is_ascii() && UnicodeWidthStr::width(cell.text.as_str()) > 1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -561,15 +942,20 @@ fn rasterize_raw_frame_idx(
     baseline: u32,
     cfg: ViewportConfig,
     glyph_cache: &mut GlyphCache,
-    palette: &[[u8; 3]; 256],
+    ascii_cache: &mut AsciiGlyphCache,
+    palette_lookup: &mut PaletteLookup,
+    dirty: &mut Vec<bool>,
+    fallback_scales: &mut Vec<Option<PxScale>>,
     custom_title: Option<&str>,
     custom_title_fs: Option<f32>,
-) {
+) -> Option<PixelRect> {
     let cell_w = cfg.cell_width_px.max(1);
     let cell_h = cfg.cell_height_px.max(1);
 
-    let default_bg_idx = find_closest_color(curr.default_bg, palette);
-    let margin_idx = find_closest_color(cfg.frame_style.margin_fill, palette);
+    let default_bg_idx = palette_lookup.find(curr.default_bg);
+    let margin_idx = palette_lookup.find(cfg.frame_style.margin_fill);
+
+    let mut dirty_rect: Option<PixelRect> = None;
 
     if prev.is_none() {
         fill_rect_idx(
@@ -582,7 +968,7 @@ fn rasterize_raw_frame_idx(
             margin_idx,
         );
         if cfg.frame_style.window_shadow && cfg.frame_style.margin_px > 0 {
-            draw_window_shadow_idx(buf, cfg, margin_idx, palette);
+            draw_window_shadow_idx(buf, cfg, margin_idx, palette_lookup);
         }
         fill_rect_idx(
             buf,
@@ -593,64 +979,85 @@ fn rasterize_raw_frame_idx(
             cfg.frame_h,
             default_bg_idx,
         );
+        dirty_rect = Some(PixelRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: cfg.canvas_w,
+            max_y: cfg.canvas_h,
+        });
+    }
+
+    // Precompute mouse bounding boxes once per frame (0, 1, or 2 rects).
+    let mut mouse_rects = [(0i32, 0i32, 0i32, 0i32); 2];
+    let mut mouse_rect_count = 0usize;
+    for (m_col, m_row, _) in [curr.mouse_cursor, prev.and_then(|p| p.mouse_cursor)]
+        .into_iter()
+        .flatten()
+    {
+        let cx = (cfg.content_x as f32 + m_col * cell_w as f32 + cell_w as f32 / 2.0) as i32;
+        let cy = (cfg.content_y as f32 + m_row * cell_h as f32 + cell_h as f32 / 2.0) as i32;
+        mouse_rects[mouse_rect_count] = (
+            cx - MOUSE_RIPPLE_MAX_RADIUS,
+            cx + MOUSE_RIPPLE_MAX_RADIUS,
+            cy - MOUSE_RIPPLE_MAX_RADIUS,
+            cy + MOUSE_RIPPLE_MAX_RADIUS,
+        );
+        mouse_rect_count += 1;
     }
 
     // Restore margin/border/padding pixels under the mouse cursor areas (current and previous)
     // to erase any pointer/ripple artifacts overlapping the margins or borders/padding.
     // We do this before rendering cells and the window bar so that we don't accidentally
     // overwrite newly rendered cells or window bar elements.
-    if prev.is_some() {
-        for mouse in &[curr.mouse_cursor, prev.and_then(|p| p.mouse_cursor)] {
-            if let Some((m_col, m_row, _)) = *mouse {
-                let cx =
-                    (cfg.content_x as f32 + m_col * cell_w as f32 + cell_w as f32 / 2.0) as i32;
-                let cy =
-                    (cfg.content_y as f32 + m_row * cell_h as f32 + cell_h as f32 / 2.0) as i32;
+    if prev.is_some() && mouse_rect_count > 0 {
+        let radius = cfg
+            .frame_style
+            .border_radius_px
+            .min(cfg.frame_w / 2)
+            .min(cfg.frame_h / 2) as i64;
 
-                let x_min = (cx - MOUSE_RIPPLE_MAX_RADIUS).max(0) as u32;
-                let x_max = (cx + MOUSE_RIPPLE_MAX_RADIUS)
-                    .min(cfg.canvas_w as i32 - 1)
-                    .max(0) as u32;
-                let y_min = (cy - MOUSE_RIPPLE_MAX_RADIUS).max(0) as u32;
-                let y_max = (cy + MOUSE_RIPPLE_MAX_RADIUS)
-                    .min(cfg.canvas_h as i32 - 1)
-                    .max(0) as u32;
+        for &(rx_min, rx_max, ry_min, ry_max) in &mouse_rects[..mouse_rect_count] {
+            let x_min = rx_min.max(0) as u32;
+            let x_max = rx_max.min(cfg.canvas_w as i32 - 1).max(0) as u32;
+            let y_min = ry_min.max(0) as u32;
+            let y_max = ry_max.min(cfg.canvas_h as i32 - 1).max(0) as u32;
+            PixelRect::union_into(
+                &mut dirty_rect,
+                x_min,
+                y_min,
+                x_max.saturating_sub(x_min) + 1,
+                y_max.saturating_sub(y_min) + 1,
+                cfg.canvas_w,
+                cfg.canvas_h,
+            );
 
-                let radius = cfg
-                    .frame_style
-                    .border_radius_px
-                    .min(cfg.frame_w / 2)
-                    .min(cfg.frame_h / 2) as i64;
+            for py in y_min..=y_max {
+                for px in x_min..=x_max {
+                    let in_frame = px >= cfg.frame_x
+                        && px < cfg.frame_x + cfg.frame_w
+                        && py >= cfg.frame_y
+                        && py < cfg.frame_y + cfg.frame_h;
 
-                for py in y_min..=y_max {
-                    for px in x_min..=x_max {
-                        let in_frame = px >= cfg.frame_x
-                            && px < cfg.frame_x + cfg.frame_w
-                            && py >= cfg.frame_y
-                            && py < cfg.frame_y + cfg.frame_h;
+                    let is_margin = if !in_frame {
+                        true
+                    } else if radius > 0 {
+                        !inside_rounded_rect(px, py, cfg, radius)
+                    } else {
+                        false
+                    };
 
-                        let is_margin = if !in_frame {
-                            true
-                        } else if radius > 0 {
-                            !inside_rounded_rect(px, py, cfg, radius)
+                    let i = (py * cfg.canvas_w + px) as usize;
+                    if i < buf.len() {
+                        if is_margin {
+                            buf[i] = margin_pixel_idx(px, py, cfg, margin_idx, palette_lookup);
                         } else {
-                            false
-                        };
+                            let in_cells = px >= cfg.content_x
+                                && px < cfg.content_x + curr.cols as u32 * cell_w
+                                && py >= cfg.content_y
+                                && py < cfg.content_y + curr.rows as u32 * cell_h;
 
-                        let i = (py * cfg.canvas_w + px) as usize;
-                        if i < buf.len() {
-                            if is_margin {
-                                buf[i] = margin_pixel_idx(px, py, cfg, margin_idx, palette);
-                            } else {
-                                // Check if this pixel is outside the terminal cells area
-                                let in_cells = px >= cfg.content_x
-                                    && px < cfg.content_x + curr.cols as u32 * cell_w
-                                    && py >= cfg.content_y
-                                    && py < cfg.content_y + curr.rows as u32 * cell_h;
-
-                                if !in_cells {
-                                    buf[i] = default_bg_idx;
-                                }
+                            if !in_cells {
+                                buf[i] = default_bg_idx;
                             }
                         }
                     }
@@ -662,16 +1069,11 @@ fn rasterize_raw_frame_idx(
     let title = custom_title.or(curr.title.as_deref());
     let prev_title = custom_title.or(prev.and_then(|p| p.title.as_deref()));
     let mut title_changed = prev.is_none() || title != prev_title;
-    if !title_changed && cfg.frame_style.window_bar.enabled() {
-        for mouse in &[curr.mouse_cursor, prev.and_then(|p| p.mouse_cursor)] {
-            if let Some((_, m_row, _)) = *mouse {
-                let cy =
-                    (cfg.content_y as f32 + m_row * cell_h as f32 + cell_h as f32 / 2.0) as i32;
-                let y_min = cy - MOUSE_RIPPLE_MAX_RADIUS;
-                if y_min < (cfg.frame_y + cfg.bar_h) as i32 {
-                    title_changed = true;
-                    break;
-                }
+    if !title_changed && cfg.frame_style.window_bar.enabled() && mouse_rect_count > 0 {
+        for &(_, _, ry_min, _) in &mouse_rects[..mouse_rect_count] {
+            if ry_min < (cfg.frame_y + cfg.bar_h) as i32 {
+                title_changed = true;
+                break;
             }
         }
     }
@@ -685,7 +1087,16 @@ fn rasterize_raw_frame_idx(
             cfg.bar_h,
             default_bg_idx,
         );
-        draw_window_bar_idx(buf, prev_buf, cfg, palette, curr.default_bg);
+        PixelRect::union_into(
+            &mut dirty_rect,
+            0,
+            cfg.frame_y,
+            cfg.canvas_w,
+            cfg.bar_h + 4,
+            cfg.canvas_w,
+            cfg.canvas_h,
+        );
+        draw_window_bar_idx(buf, prev_buf, cfg, palette_lookup, curr.default_bg);
         if let Some(t) = title
             && !t.is_empty()
         {
@@ -704,7 +1115,7 @@ fn rasterize_raw_frame_idx(
             draw_string_idx(
                 buf,
                 prev_buf,
-                palette,
+                palette_lookup,
                 cfg.canvas_w,
                 cfg.canvas_h,
                 start_x as u32,
@@ -721,26 +1132,92 @@ fn rasterize_raw_frame_idx(
 
     let rows = curr.rows as usize;
     let cols = curr.cols as usize;
-    let mut dirty = vec![false; rows * cols];
-    for row in 0..rows {
-        for col in 0..cols {
-            let idx = row * cols + col;
-            if idx < curr.cells.len() {
-                dirty[idx] = is_cell_changed(col, row, curr, prev, cfg, cell_w, cell_h);
-            }
+    let num_cells = rows * cols;
+    dirty.clear();
+    dirty.resize(num_cells, false);
+
+    match prev {
+        None => {
+            dirty[..num_cells.min(curr.cells.len())].fill(true);
         }
-        // Wide glyphs at `col` spill into `col + 1`; keep wide pairs dirty together
-        // so redrawing `col + 1` re-rasters the wide glyph at `col` as well.
-        for col in 0..cols.saturating_sub(1) {
-            let idx = row * cols + col;
-            let curr_wide = idx < curr.cells.len() && cell_is_wide(&curr.cells[idx]);
-            let prev_wide = prev.is_some_and(|p| {
-                let p_idx = row * p.cols as usize + col;
-                p_idx < p.cells.len() && cell_is_wide(&p.cells[p_idx])
-            });
-            if (curr_wide || prev_wide) && (dirty[idx] || dirty[idx + 1]) {
-                dirty[idx] = true;
-                dirty[idx + 1] = true;
+        Some(prev) => {
+            let same_grid = prev.cols == curr.cols && prev.rows == curr.rows;
+            let prev_len = prev.cells.len();
+            let curr_len = curr.cells.len();
+
+            if same_grid && prev_len >= num_cells && curr_len >= num_cells {
+                for idx in 0..num_cells {
+                    if curr.cells[idx] != prev.cells[idx] {
+                        dirty[idx] = true;
+                    }
+                }
+            } else {
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let idx = row * cols + col;
+                        let prev_idx = row * prev.cols as usize + col;
+                        if idx < curr_len
+                            && (prev_idx >= prev_len || curr.cells[idx] != prev.cells[prev_idx])
+                        {
+                            dirty[idx] = true;
+                        }
+                    }
+                }
+            }
+
+            if curr.cursor != prev.cursor {
+                for cursor in [curr.cursor, prev.cursor].into_iter().flatten() {
+                    let (cc, cr) = (cursor.0 as usize, cursor.1 as usize);
+                    if cr < rows && cc < cols {
+                        let idx = cr * cols + cc;
+                        if idx < curr_len {
+                            dirty[idx] = true;
+                        }
+                    }
+                }
+            }
+
+            if mouse_rect_count > 0 {
+                for &(x_min, x_max, y_min, y_max) in &mouse_rects[..mouse_rect_count] {
+                    let c0 = ((x_min - cfg.content_x as i32).max(0) as u32 / cell_w) as usize;
+                    let c1 = ((x_max - cfg.content_x as i32).max(0) as u32)
+                        .div_ceil(cell_w)
+                        .min(cols as u32) as usize;
+                    let r0 = ((y_min - cfg.content_y as i32).max(0) as u32 / cell_h) as usize;
+                    let r1 = ((y_max - cfg.content_y as i32).max(0) as u32)
+                        .div_ceil(cell_h)
+                        .min(rows as u32) as usize;
+                    for row in r0..r1 {
+                        for col in c0..c1 {
+                            let idx = row * cols + col;
+                            if idx < curr_len {
+                                dirty[idx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Wide glyphs at `col` spill into `col + 1`; keep wide pairs dirty together
+            // so redrawing `col + 1` re-rasters the wide glyph at `col` as well.
+            for row in 0..rows {
+                let row_off = row * cols;
+                let prev_row_off = row * prev.cols as usize;
+                for col in 0..cols.saturating_sub(1) {
+                    let idx = row_off + col;
+                    if !dirty[idx] && !dirty[idx + 1] {
+                        continue;
+                    }
+                    let curr_wide = idx < curr_len && cell_is_wide(&curr.cells[idx]);
+                    let prev_wide = {
+                        let p_idx = prev_row_off + col;
+                        p_idx < prev_len && cell_is_wide(&prev.cells[p_idx])
+                    };
+                    if curr_wide || prev_wide {
+                        dirty[idx] = true;
+                        dirty[idx + 1] = true;
+                    }
+                }
             }
         }
     }
@@ -760,197 +1237,316 @@ fn rasterize_raw_frame_idx(
         (fg, bg)
     };
 
+    let primary_reg = font_set.regular.first().copied();
+    let primary_bold = font_set.bold.first().copied();
+    let primary_italic = font_set.italic.first().copied();
+    let primary_bi = font_set.bold_italic.first().copied();
+    let ref_h = {
+        let (_, font_ref) = font_set.select_for_char(0, 'M');
+        let scaled_ref = font_ref.as_scaled(scale);
+        scaled_ref.ascent() - scaled_ref.descent()
+    };
+
     // Pass 1: paint dirty cell backgrounds so adjacent cell backgrounds never
     // overwrite the right half of wide characters or overhanging ascenders/descenders.
+    let mut cell_min_col = usize::MAX;
+    let mut cell_max_col = 0usize;
+    let mut cell_min_row = usize::MAX;
+    let mut cell_max_row = 0usize;
+
     for row in 0..rows {
+        let row_off = row * cols;
+        let y = cfg.content_y + row as u32 * cell_h;
         for col in 0..cols {
-            let idx = row * cols + col;
+            let idx = row_off + col;
             if idx >= curr.cells.len() || !dirty[idx] {
                 continue;
             }
+            if col < cell_min_col {
+                cell_min_col = col;
+            }
+            if col > cell_max_col {
+                cell_max_col = col;
+            }
+            if row < cell_min_row {
+                cell_min_row = row;
+            }
+            if row > cell_max_row {
+                cell_max_row = row;
+            }
             let x = cfg.content_x + col as u32 * cell_w;
-            let y = cfg.content_y + row as u32 * cell_h;
             let (_, bg) = resolve_cell_colors(col, row, &curr.cells[idx]);
-            let bg_idx = find_closest_color(bg, palette);
+            let bg_idx = palette_lookup.find(bg);
             fill_rect_idx(buf, cfg.canvas_w, x, y, cell_w, cell_h, bg_idx);
         }
     }
 
+    if cell_min_col <= cell_max_col {
+        PixelRect::union_into(
+            &mut dirty_rect,
+            cfg.content_x + cell_min_col as u32 * cell_w,
+            cfg.content_y + cell_min_row as u32 * cell_h,
+            (cell_max_col - cell_min_col + 1) as u32 * cell_w,
+            (cell_max_row - cell_min_row + 1) as u32 * cell_h,
+            cfg.canvas_w,
+            cfg.canvas_h,
+        );
+    }
+
     // Pass 2: draw foreground glyphs and text decorations over painted backgrounds.
-    for row in 0..rows {
-        for col in 0..cols {
-            let idx = row * cols + col;
-            if idx >= curr.cells.len() || !dirty[idx] {
-                continue;
-            }
-            let x = cfg.content_x + col as u32 * cell_w;
+    let content_x_end = cfg.content_x + cols as u32 * cell_w;
+    let content_y_end = cfg.content_y + rows as u32 * cell_h;
+    let letter_spacing_half = (cfg.letter_spacing / 2.0).floor();
+
+    if cell_min_col <= cell_max_col {
+        for row in cell_min_row..=cell_max_row {
+            let row_off = row * cols;
             let y = cfg.content_y + row as u32 * cell_h;
-            let cell = &curr.cells[idx];
-            let (fg, _) = resolve_cell_colors(col, row, cell);
+            let clip_y_min = y as i32;
+            let clip_y_max = (y + cell_h).min(content_y_end) as i32;
+            let pen_y_baseline = y as i32 + baseline as i32;
 
-            if !cell.text.is_empty() {
-                let cell_span = if cell_is_wide(cell) { 2 } else { 1 };
-                let clip_x_min = x as i32;
-                let clip_x_max =
-                    (x + cell_span * cell_w).min(cfg.content_x + cols as u32 * cell_w) as i32;
-                let clip_y_min = y as i32;
-                let clip_y_max = (y + cell_h).min(cfg.content_y + rows as u32 * cell_h) as i32;
+            for col in cell_min_col..=cell_max_col {
+                let idx = row_off + col;
+                if idx >= curr.cells.len() || !dirty[idx] {
+                    continue;
+                }
+                let x = cfg.content_x + col as u32 * cell_w;
+                let cell = &curr.cells[idx];
+                let (fg, _) = resolve_cell_colors(col, row, cell);
+                let fg_idx = palette_lookup.find(fg);
 
-                let mut pen_x = x as f32;
-                let pen_y_baseline = y as i32 + baseline as i32;
-                for ch in cell.text.chars() {
-                    if is_braille(ch) {
-                        draw_braille_cell_idx(
-                            buf,
-                            prev_buf,
-                            palette,
-                            cfg.canvas_w,
-                            cfg.canvas_h,
-                            pen_x as u32,
-                            y,
-                            cell_w,
-                            cell_h,
-                            ch,
-                            fg,
-                            curr.default_bg,
-                        );
-                        pen_x += cell_w as f32;
-                        continue;
-                    }
+                if !cell.text.is_empty() {
+                    let bytes = cell.text.as_bytes();
+                    if bytes.len() == 1 && bytes[0] >= 0x20 && bytes[0] <= 0x7E {
+                        if bytes[0] != b' ' {
+                            let style_bucket = ((cell.flags & style_flags::BOLD != 0) as usize)
+                                | (((cell.flags & style_flags::ITALIC != 0) as usize) << 1);
+                            if let Some(bm) = ascii_cache.get_or_insert(
+                                style_bucket,
+                                bytes[0],
+                                cell.flags,
+                                font_set,
+                                scale,
+                            ) {
+                                let clip_x_min = x as i32;
+                                let clip_x_max = (x + cell_w).min(content_x_end) as i32;
+                                let base_px = (x as f32 + letter_spacing_half) as i32 + bm.offset_x;
+                                let base_py = pen_y_baseline + bm.offset_y;
+                                let cw_i32 = cfg.canvas_w as i32;
+                                let ch_i32 = cfg.canvas_h as i32;
+                                let gx_start = (clip_x_min.max(0) - base_px).max(0) as u32;
+                                let gx_end = (clip_x_max.min(cw_i32) - base_px)
+                                    .clamp(0, bm.width as i32)
+                                    as u32;
+                                let gy_start = (clip_y_min.max(0) - base_py).max(0) as u32;
+                                let gy_end = (clip_y_max.min(ch_i32) - base_py)
+                                    .clamp(0, bm.height as i32)
+                                    as u32;
 
-                    let (font_idx, font) = font_set.select_for_char(cell.flags, ch);
-                    let glyph_id: GlyphId = font.glyph_id(ch);
-
-                    let is_primary = Some(font_idx) == font_set.regular.first().copied()
-                        || Some(font_idx) == font_set.bold.first().copied()
-                        || Some(font_idx) == font_set.italic.first().copied()
-                        || Some(font_idx) == font_set.bold_italic.first().copied();
-
-                    let mut glyph_scale = if is_primary {
-                        scale
-                    } else {
-                        let (_, font_ref) = font_set.select_for_char(0, 'M');
-                        let scaled_ref = font_ref.as_scaled(scale);
-                        let ref_h = scaled_ref.ascent() - scaled_ref.descent();
-                        let font_scaled = font.as_scaled(scale);
-                        let glyph_h = (font_scaled.ascent() - font_scaled.descent()).max(1.0);
-                        let scale_factor = ref_h / glyph_h;
-                        PxScale::from(scale.x * scale_factor)
-                    };
-
-                    let mut char_baseline = if is_primary {
-                        pen_y_baseline
-                    } else {
-                        let font_scaled = font.as_scaled(glyph_scale);
-                        let cell_center_y = y as f32 + cell_h as f32 / 2.0;
-                        let glyph_center_y = (font_scaled.ascent() + font_scaled.descent()) / 2.0;
-                        (cell_center_y + glyph_center_y) as i32
-                    };
-
-                    if is_box_drawing(ch) {
-                        let scaled = font.as_scaled(scale);
-                        let advance = scaled.h_advance(glyph_id);
-                        let bbox_w = cell_w as f32;
-                        let bbox_h = cell_h as f32;
-
-                        let glyph_w = advance.max(1.0);
-                        let glyph_h = (scaled.ascent() - scaled.descent()).max(1.0);
-
-                        // Stretch box drawing character to fill cell width and height.
-                        glyph_scale.x = scale.x * (bbox_w / glyph_w);
-                        glyph_scale.y = scale.y * (bbox_h / glyph_h);
-
-                        let stretched_scaled = font.as_scaled(glyph_scale);
-                        char_baseline = (y as f32 + stretched_scaled.ascent()).round() as i32;
-                    }
-
-                    let cache_key = GlyphCacheKey {
-                        font_idx: font_idx as u16,
-                        glyph_id: glyph_id.0,
-                        scale_bits_x: glyph_scale.x.to_bits(),
-                        scale_bits_y: glyph_scale.y.to_bits(),
-                    };
-                    let bitmap = glyph_cache.entry(cache_key).or_insert_with(|| {
-                        let glyph: Glyph = glyph_id.with_scale(glyph_scale);
-                        font.outline_glyph(glyph).map(|outline| {
-                            let bounds = outline.px_bounds();
-                            let w = bounds.width().round() as u32;
-                            let h = bounds.height().round() as u32;
-                            let mut pixels = vec![0.0f32; (w * h) as usize];
-                            outline.draw(|gx, gy, coverage| {
-                                let i = (gy * w + gx) as usize;
-                                if i < pixels.len() {
-                                    pixels[i] = coverage;
+                                for gy in gy_start..gy_end {
+                                    let py = (base_py + gy as i32) as u32;
+                                    let bm_row = (gy * bm.width) as usize;
+                                    let dst_row = (py * cfg.canvas_w) as usize;
+                                    for gx in gx_start..gx_end {
+                                        let alpha = bm.pixels[bm_row + gx as usize];
+                                        if alpha == 0 {
+                                            continue;
+                                        }
+                                        let px = (base_px + gx as i32) as u32;
+                                        let dst_idx = dst_row + px as usize;
+                                        if alpha == 255 {
+                                            buf[dst_idx] = fg_idx;
+                                        } else {
+                                            blend_pixel_u8(
+                                                buf,
+                                                prev_buf,
+                                                palette_lookup,
+                                                dst_idx,
+                                                fg,
+                                                fg_idx,
+                                                alpha,
+                                                curr.default_bg,
+                                            );
+                                        }
+                                    }
                                 }
-                            });
-                            GlyphBitmap {
-                                offset_x: bounds.min.x.round() as i32,
-                                offset_y: bounds.min.y.round() as i32,
-                                width: w,
-                                height: h,
-                                pixels,
                             }
-                        })
-                    });
-
-                    if let Some(bm) = bitmap.as_ref() {
-                        let mut draw_pen_x = pen_x;
-                        if !is_box_drawing(ch) {
-                            draw_pen_x += (cfg.letter_spacing / 2.0).floor();
                         }
-                        for gy in 0..bm.height {
-                            for gx in 0..bm.width {
-                                let coverage = bm.pixels[(gy * bm.width + gx) as usize];
-                                if coverage <= 0.0 {
-                                    continue;
-                                }
-                                let px = draw_pen_x as i32 + bm.offset_x + gx as i32;
-                                let py = char_baseline + bm.offset_y + gy as i32;
-                                if px < clip_x_min
-                                    || py < clip_y_min
-                                    || px >= clip_x_max
-                                    || py >= clip_y_max
-                                {
-                                    continue;
-                                }
-                                let (px, py) = (px as u32, py as u32);
-                                if px >= cfg.canvas_w || py >= cfg.canvas_h {
-                                    continue;
-                                }
-                                blend_pixel_idx(
+                    } else {
+                        let cell_span = if cell_is_wide(cell) { 2 } else { 1 };
+                        let clip_x_min = x as i32;
+                        let clip_x_max = (x + cell_span * cell_w).min(content_x_end) as i32;
+
+                        let mut pen_x = x as f32;
+                        for ch in cell.text.chars() {
+                            if is_braille(ch) {
+                                draw_braille_cell_idx(
                                     buf,
                                     prev_buf,
-                                    palette,
+                                    palette_lookup,
                                     cfg.canvas_w,
-                                    px,
-                                    py,
+                                    cfg.canvas_h,
+                                    pen_x as u32,
+                                    y,
+                                    cell_w,
+                                    cell_h,
+                                    ch,
                                     fg,
-                                    coverage,
+                                    fg_idx,
                                     curr.default_bg,
                                 );
+                                pen_x += cell_w as f32;
+                                continue;
+                            }
+
+                            let (font_idx, font) = font_set.select_for_char(cell.flags, ch);
+                            let glyph_id: GlyphId = font.glyph_id(ch);
+
+                            let is_primary = Some(font_idx) == primary_reg
+                                || Some(font_idx) == primary_bold
+                                || Some(font_idx) == primary_italic
+                                || Some(font_idx) == primary_bi;
+
+                            let mut glyph_scale = if is_primary {
+                                scale
+                            } else {
+                                if font_idx >= fallback_scales.len() {
+                                    fallback_scales.resize(font_idx + 1, None);
+                                }
+                                *fallback_scales[font_idx].get_or_insert_with(|| {
+                                    let font_scaled = font.as_scaled(scale);
+                                    let glyph_h =
+                                        (font_scaled.ascent() - font_scaled.descent()).max(1.0);
+                                    let scale_factor = ref_h / glyph_h;
+                                    PxScale::from(scale.x * scale_factor)
+                                })
+                            };
+
+                            let mut char_baseline = if is_primary {
+                                pen_y_baseline
+                            } else {
+                                let font_scaled = font.as_scaled(glyph_scale);
+                                let cell_center_y = y as f32 + cell_h as f32 / 2.0;
+                                let glyph_center_y =
+                                    (font_scaled.ascent() + font_scaled.descent()) / 2.0;
+                                (cell_center_y + glyph_center_y) as i32
+                            };
+
+                            let box_char = is_box_drawing(ch);
+                            if box_char {
+                                let scaled = font.as_scaled(scale);
+                                let advance = scaled.h_advance(glyph_id);
+                                let bbox_w = cell_w as f32;
+                                let bbox_h = cell_h as f32;
+
+                                let glyph_w = advance.max(1.0);
+                                let glyph_h = (scaled.ascent() - scaled.descent()).max(1.0);
+
+                                glyph_scale.x = scale.x * (bbox_w / glyph_w);
+                                glyph_scale.y = scale.y * (bbox_h / glyph_h);
+
+                                let stretched_scaled = font.as_scaled(glyph_scale);
+                                char_baseline =
+                                    (y as f32 + stretched_scaled.ascent()).round() as i32;
+                            }
+
+                            let cache_key = GlyphCacheKey {
+                                font_idx: font_idx as u16,
+                                glyph_id: glyph_id.0,
+                                scale_bits_x: glyph_scale.x.to_bits(),
+                                scale_bits_y: glyph_scale.y.to_bits(),
+                            };
+                            let bitmap = glyph_cache.entry(cache_key).or_insert_with(|| {
+                                let glyph: Glyph = glyph_id.with_scale(glyph_scale);
+                                font.outline_glyph(glyph).map(|outline| {
+                                    let bounds = outline.px_bounds();
+                                    let w = bounds.width().round() as u32;
+                                    let h = bounds.height().round() as u32;
+                                    let mut pixels = vec![0u8; (w * h) as usize];
+                                    outline.draw(|gx, gy, coverage| {
+                                        let i = (gy * w + gx) as usize;
+                                        if i < pixels.len() {
+                                            let q = (coverage * 5.0 + 0.5).clamp(0.0, 5.0) as u8;
+                                            pixels[i] = q * 51;
+                                        }
+                                    });
+                                    GlyphBitmap {
+                                        offset_x: bounds.min.x.round() as i32,
+                                        offset_y: bounds.min.y.round() as i32,
+                                        width: w,
+                                        height: h,
+                                        pixels,
+                                    }
+                                })
+                            });
+
+                            if let Some(bm) = bitmap.as_ref() {
+                                let mut draw_pen_x = pen_x;
+                                if !box_char {
+                                    draw_pen_x += letter_spacing_half;
+                                }
+                                let base_px = draw_pen_x as i32 + bm.offset_x;
+                                let base_py = char_baseline + bm.offset_y;
+                                let cw_i32 = cfg.canvas_w as i32;
+                                let ch_i32 = cfg.canvas_h as i32;
+                                let gx_start = (clip_x_min.max(0) - base_px).max(0) as u32;
+                                let gx_end = (clip_x_max.min(cw_i32) - base_px)
+                                    .clamp(0, bm.width as i32)
+                                    as u32;
+                                let gy_start = (clip_y_min.max(0) - base_py).max(0) as u32;
+                                let gy_end = (clip_y_max.min(ch_i32) - base_py)
+                                    .clamp(0, bm.height as i32)
+                                    as u32;
+
+                                for gy in gy_start..gy_end {
+                                    let py = (base_py + gy as i32) as u32;
+                                    let bm_row = (gy * bm.width) as usize;
+                                    let dst_row = (py * cfg.canvas_w) as usize;
+                                    for gx in gx_start..gx_end {
+                                        let alpha = bm.pixels[bm_row + gx as usize];
+                                        if alpha == 0 {
+                                            continue;
+                                        }
+                                        let px = (base_px + gx as i32) as u32;
+                                        let dst_idx = dst_row + px as usize;
+                                        if alpha == 255 {
+                                            buf[dst_idx] = fg_idx;
+                                        } else {
+                                            blend_pixel_u8(
+                                                buf,
+                                                prev_buf,
+                                                palette_lookup,
+                                                dst_idx,
+                                                fg,
+                                                fg_idx,
+                                                alpha,
+                                                curr.default_bg,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            if cell.text.len() > ch.len_utf8() {
+                                let scaled = font.as_scaled(scale);
+                                pen_x += scaled.h_advance(glyph_id);
                             }
                         }
                     }
-
-                    let scaled = font.as_scaled(scale);
-                    pen_x += scaled.h_advance(glyph_id);
                 }
-            }
 
-            if cell.flags & style_flags::UNDERLINE != 0 {
-                let uy = y + cell_h.saturating_sub(2);
-                let fg_idx = find_closest_color(fg, palette);
-                fill_rect_idx(buf, cfg.canvas_w, x, uy, cell_w, 1, fg_idx);
-            }
-            if cell.flags & style_flags::STRIKETHROUGH != 0 {
-                let sy = y + cell_h / 2;
-                let fg_idx = find_closest_color(fg, palette);
-                fill_rect_idx(buf, cfg.canvas_w, x, sy, cell_w, 1, fg_idx);
+                if cell.flags & style_flags::UNDERLINE != 0 {
+                    let uy = y + cell_h.saturating_sub(2);
+                    fill_rect_idx(buf, cfg.canvas_w, x, uy, cell_w, 1, fg_idx);
+                }
+                if cell.flags & style_flags::STRIKETHROUGH != 0 {
+                    let sy = y + cell_h / 2;
+                    fill_rect_idx(buf, cfg.canvas_w, x, sy, cell_w, 1, fg_idx);
+                }
             }
         }
     }
-
-    // Margin, border, and padding restoration is now handled at the start of rasterize_raw_frame_idx.
 
     if let Some((m_col, m_row, m_state)) = curr.mouse_cursor {
         use crate::recording::MouseState;
@@ -962,7 +1558,7 @@ fn rasterize_raw_frame_idx(
                 draw_circle_idx(
                     buf,
                     prev_buf,
-                    palette,
+                    palette_lookup,
                     cfg.canvas_w,
                     cfg.canvas_h,
                     cx,
@@ -977,7 +1573,7 @@ fn rasterize_raw_frame_idx(
                 draw_circle_idx(
                     buf,
                     prev_buf,
-                    palette,
+                    palette_lookup,
                     cfg.canvas_w,
                     cfg.canvas_h,
                     cx,
@@ -991,13 +1587,15 @@ fn rasterize_raw_frame_idx(
             MouseState::Moving => {}
         }
 
+        let white_idx = palette_lookup.find([255, 255, 255]);
+        let black_idx = palette_lookup.find([0, 0, 0]);
         for dy in 0..MOUSE_POINTER_HEIGHT {
             for dx in 0..MOUSE_POINTER_WIDTH {
                 let val = CURSOR_BITMAP[(dy * MOUSE_POINTER_WIDTH + dx) as usize];
                 if val == 0 {
                     continue;
                 }
-                let color = if val == 1 { [255, 255, 255] } else { [0, 0, 0] };
+                let color_idx = if val == 1 { white_idx } else { black_idx };
                 for sy in 0..2 {
                     for sx in 0..2 {
                         let px = cx + (dx as i32 * 2) + sx;
@@ -1007,17 +1605,7 @@ fn rasterize_raw_frame_idx(
                             && py >= 0
                             && py < cfg.canvas_h as i32
                         {
-                            blend_pixel_idx(
-                                buf,
-                                prev_buf,
-                                palette,
-                                cfg.canvas_w,
-                                px as u32,
-                                py as u32,
-                                color,
-                                1.0,
-                                curr.default_bg,
-                            );
+                            buf[(py as u32 * cfg.canvas_w + px as u32) as usize] = color_idx;
                         }
                     }
                 }
@@ -1032,14 +1620,16 @@ fn rasterize_raw_frame_idx(
             cfg,
             cfg.frame_style.border_radius_px,
             margin_idx,
-            palette,
+            palette_lookup,
             prev.is_some(),
         );
     }
 
     if cfg.frame_style.window_shadow && prev.is_none() {
-        draw_window_rim_idx(buf, cfg, curr.default_bg, palette);
+        draw_window_rim_idx(buf, cfg, curr.default_bg, palette_lookup);
     }
+
+    dirty_rect
 }
 
 fn blend_rgb(fg: [u8; 3], bg: [u8; 3], alpha: f32) -> [u8; 3] {
@@ -1112,7 +1702,7 @@ fn margin_pixel_idx(
     py: u32,
     cfg: ViewportConfig,
     margin_idx: u8,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
 ) -> u8 {
     if !cfg.frame_style.window_shadow || cfg.frame_style.margin_px == 0 {
         return margin_idx;
@@ -1122,14 +1712,14 @@ fn margin_pixel_idx(
         return margin_idx;
     }
     let rgb = blend_rgb([0, 0, 0], cfg.frame_style.margin_fill, alpha);
-    find_closest_color(rgb, palette)
+    palette_lookup.find(rgb)
 }
 
 fn draw_window_shadow_idx(
     buf: &mut [u8],
     cfg: ViewportConfig,
     margin_idx: u8,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
 ) {
     let margin = cfg.frame_style.margin_px as f32;
     let dy = (margin * 0.22).clamp(4.0, 10.0);
@@ -1154,7 +1744,7 @@ fn draw_window_shadow_idx(
             }
             let idx = (py * cfg.canvas_w + px) as usize;
             if idx < buf.len() {
-                buf[idx] = margin_pixel_idx(px, py, cfg, margin_idx, palette);
+                buf[idx] = margin_pixel_idx(px, py, cfg, margin_idx, palette_lookup);
             }
         }
     }
@@ -1164,14 +1754,14 @@ fn draw_window_rim_idx(
     buf: &mut [u8],
     cfg: ViewportConfig,
     default_bg: [u8; 3],
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
 ) {
     let r = cfg
         .frame_style
         .border_radius_px
         .min(cfg.frame_w / 2)
         .min(cfg.frame_h / 2) as f32;
-    let rim_idx = find_closest_color(blend_rgb([255, 255, 255], default_bg, 0.15), palette);
+    let rim_idx = palette_lookup.find(blend_rgb([255, 255, 255], default_bg, 0.15));
     let x0 = cfg.frame_x;
     let x1 = cfg.frame_x + cfg.frame_w;
     let y0 = cfg.frame_y;
@@ -1283,20 +1873,23 @@ fn fill_rect_idx(buf: &mut [u8], w: u32, x: u32, y: u32, width: u32, height: u32
     }
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn blend_pixel_idx(
+fn blend_pixel_u8(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
-    palette: &[[u8; 3]; 256],
-    w: u32,
-    x: u32,
-    y: u32,
+    palette_lookup: &mut PaletteLookup,
+    idx: usize,
     color: [u8; 3],
-    alpha: f32,
+    color_idx: u8,
+    alpha: u8,
     default_bg: [u8; 3],
 ) {
-    let idx = (y * w + x) as usize;
-    if idx >= buf.len() {
+    if idx >= buf.len() || alpha == 0 {
+        return;
+    }
+    if alpha == 255 {
+        buf[idx] = color_idx;
         return;
     }
     let mut bg_idx = buf[idx];
@@ -1309,17 +1902,42 @@ fn blend_pixel_idx(
     let bg = if bg_idx == TRANSPARENT_COLOR_INDEX {
         default_bg
     } else {
-        palette[bg_idx as usize]
+        palette_lookup.palette[bg_idx as usize]
     };
-    let r = color[0] as f32 * alpha + bg[0] as f32 * (1.0 - alpha);
-    let g = color[1] as f32 * alpha + bg[1] as f32 * (1.0 - alpha);
-    let b = color[2] as f32 * alpha + bg[2] as f32 * (1.0 - alpha);
+    let a = alpha as u32;
+    let inv = 255 - a;
     let blended = [
-        r.round().clamp(0.0, 255.0) as u8,
-        g.round().clamp(0.0, 255.0) as u8,
-        b.round().clamp(0.0, 255.0) as u8,
+        ((color[0] as u32 * a + bg[0] as u32 * inv + 127) / 255) as u8,
+        ((color[1] as u32 * a + bg[1] as u32 * inv + 127) / 255) as u8,
+        ((color[2] as u32 * a + bg[2] as u32 * inv + 127) / 255) as u8,
     ];
-    buf[idx] = find_closest_color(blended, palette);
+    buf[idx] = palette_lookup.find_blended(blended);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_pixel_idx(
+    buf: &mut [u8],
+    prev_buf: Option<&[u8]>,
+    palette_lookup: &mut PaletteLookup,
+    w: u32,
+    x: u32,
+    y: u32,
+    color: [u8; 3],
+    color_idx: u8,
+    alpha: f32,
+    default_bg: [u8; 3],
+) {
+    let a = (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    blend_pixel_u8(
+        buf,
+        prev_buf,
+        palette_lookup,
+        (y * w + x) as usize,
+        color,
+        color_idx,
+        a,
+        default_bg,
+    );
 }
 
 fn string_width(text: &str, font_set: &FontSet, scale: PxScale) -> f32 {
@@ -1337,7 +1955,7 @@ fn string_width(text: &str, font_set: &FontSet, scale: PxScale) -> f32 {
 fn draw_string_idx(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     w: u32,
     h: u32,
     x: u32,
@@ -1349,6 +1967,7 @@ fn draw_string_idx(
     glyph_cache: &mut GlyphCache,
     default_bg: [u8; 3],
 ) {
+    let color_idx = palette_lookup.find(color);
     let mut pen_x = x as f32;
     for ch in text.chars() {
         let (font_idx, font) = font_set.select_for_char(0, ch);
@@ -1368,11 +1987,11 @@ fn draw_string_idx(
                 let bounds = outline.px_bounds();
                 let width = bounds.width().round() as u32;
                 let height = bounds.height().round() as u32;
-                let mut pixels = vec![0.0f32; (width * height) as usize];
+                let mut pixels = vec![0u8; (width * height) as usize];
                 outline.draw(|x, y, c| {
                     let idx = (y * width + x) as usize;
                     if idx < pixels.len() {
-                        pixels[idx] = c;
+                        pixels[idx] = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 });
                 GlyphBitmap {
@@ -1388,8 +2007,8 @@ fn draw_string_idx(
         if let Some(bm) = bitmap.as_ref() {
             for gy in 0..bm.height {
                 for gx in 0..bm.width {
-                    let coverage = bm.pixels[(gy * bm.width + gx) as usize];
-                    if coverage <= 0.0 {
+                    let alpha = bm.pixels[(gy * bm.width + gx) as usize];
+                    if alpha == 0 {
                         continue;
                     }
                     let px = pen_x.round() as i32 + bm.offset_x + gx as i32;
@@ -1401,8 +2020,15 @@ fn draw_string_idx(
                     if px >= w || py >= h {
                         continue;
                     }
-                    blend_pixel_idx(
-                        buf, prev_buf, palette, w, px, py, color, coverage, default_bg,
+                    blend_pixel_u8(
+                        buf,
+                        prev_buf,
+                        palette_lookup,
+                        (py * w + px) as usize,
+                        color,
+                        color_idx,
+                        alpha,
+                        default_bg,
                     );
                 }
             }
@@ -1416,7 +2042,7 @@ fn draw_string_idx(
 fn draw_circle_idx(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     w: u32,
     h: u32,
     cx: i32,
@@ -1426,6 +2052,7 @@ fn draw_circle_idx(
     opacity: f32,
     default_bg: [u8; 3],
 ) {
+    let color_idx = palette_lookup.find(color);
     let r = radius as i32;
     for y in (cy - r)..=(cy + r) {
         for x in (cx - r)..=(cx + r) {
@@ -1445,7 +2072,16 @@ fn draw_circle_idx(
 
                 if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
                     blend_pixel_idx(
-                        buf, prev_buf, palette, w, x as u32, y as u32, color, alpha, default_bg,
+                        buf,
+                        prev_buf,
+                        palette_lookup,
+                        w,
+                        x as u32,
+                        y as u32,
+                        color,
+                        color_idx,
+                        alpha,
+                        default_bg,
                     );
                 }
             }
@@ -1457,7 +2093,7 @@ fn draw_window_bar_idx(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
     cfg: ViewportConfig,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     default_bg: [u8; 3],
 ) {
     let bar_h = cfg.bar_h;
@@ -1474,11 +2110,12 @@ fn draw_window_bar_idx(
     let cy = cfg.frame_y as f32 + bar_h as f32 / 2.0;
     for (idx, color) in WINDOW_BAR_COLORS.iter().enumerate() {
         let cx = (start_x + idx as u32 * (radius * 2 + gap) + radius) as f32;
+        let color_idx = palette_lookup.find(*color);
         if is_rings {
             draw_aa_ring_idx(
                 buf,
                 prev_buf,
-                palette,
+                palette_lookup,
                 cfg.canvas_w,
                 cfg.canvas_h,
                 cx,
@@ -1486,19 +2123,21 @@ fn draw_window_bar_idx(
                 radius as f32,
                 2.2,
                 *color,
+                color_idx,
                 default_bg,
             );
         } else {
             draw_aa_circle_idx(
                 buf,
                 prev_buf,
-                palette,
+                palette_lookup,
                 cfg.canvas_w,
                 cfg.canvas_h,
                 cx,
                 cy,
                 radius as f32,
                 *color,
+                color_idx,
                 default_bg,
             );
         }
@@ -1509,7 +2148,7 @@ fn draw_window_bar_idx(
 fn draw_aa_ring_idx(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     w: u32,
     h: u32,
     cx: f32,
@@ -1517,6 +2156,7 @@ fn draw_aa_ring_idx(
     r: f32,
     stroke_w: f32,
     color: [u8; 3],
+    color_idx: u8,
     default_bg: [u8; 3],
 ) {
     let half_w = stroke_w * 0.5;
@@ -1537,7 +2177,16 @@ fn draw_aa_ring_idx(
             let coverage = outer_cov.min(inner_cov);
             if coverage > 0.0 {
                 blend_pixel_idx(
-                    buf, prev_buf, palette, w, x as u32, y as u32, color, coverage, default_bg,
+                    buf,
+                    prev_buf,
+                    palette_lookup,
+                    w,
+                    x as u32,
+                    y as u32,
+                    color,
+                    color_idx,
+                    coverage,
+                    default_bg,
                 );
             }
         }
@@ -1548,7 +2197,7 @@ fn draw_aa_ring_idx(
 fn draw_braille_cell_idx(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     canvas_w: u32,
     canvas_h: u32,
     cell_x: u32,
@@ -1557,6 +2206,7 @@ fn draw_braille_cell_idx(
     cell_h: u32,
     ch: char,
     fg: [u8; 3],
+    fg_idx: u8,
     default_bg: [u8; 3],
 ) {
     let mask = (ch as u32 - 0x2800) as u8;
@@ -1587,7 +2237,17 @@ fn draw_braille_cell_idx(
     for (bit, cx, cy) in dot_positions {
         if mask & bit != 0 {
             draw_aa_circle_idx(
-                buf, prev_buf, palette, canvas_w, canvas_h, cx, cy, dot_r, fg, default_bg,
+                buf,
+                prev_buf,
+                palette_lookup,
+                canvas_w,
+                canvas_h,
+                cx,
+                cy,
+                dot_r,
+                fg,
+                fg_idx,
+                default_bg,
             );
         }
     }
@@ -1597,13 +2257,14 @@ fn draw_braille_cell_idx(
 fn draw_aa_circle_idx(
     buf: &mut [u8],
     prev_buf: Option<&[u8]>,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     w: u32,
     h: u32,
     cx: f32,
     cy: f32,
     r: f32,
     color: [u8; 3],
+    color_idx: u8,
     default_bg: [u8; 3],
 ) {
     let min_x = (cx - r - 1.0).floor().max(0.0) as i32;
@@ -1622,7 +2283,16 @@ fn draw_aa_circle_idx(
                 let coverage = (outer_r - dist).clamp(0.0, 1.0);
                 if coverage > 0.0 {
                     blend_pixel_idx(
-                        buf, prev_buf, palette, w, x as u32, y as u32, color, coverage, default_bg,
+                        buf,
+                        prev_buf,
+                        palette_lookup,
+                        w,
+                        x as u32,
+                        y as u32,
+                        color,
+                        color_idx,
+                        coverage,
+                        default_bg,
                     );
                 }
             }
@@ -1636,7 +2306,7 @@ fn mask_outside_rounded_rect_idx(
     cfg: ViewportConfig,
     radius: u32,
     margin_idx: u8,
-    palette: &[[u8; 3]; 256],
+    palette_lookup: &mut PaletteLookup,
     only_modified: bool,
 ) {
     let r = radius.min(cfg.frame_w / 2).min(cfg.frame_h / 2);
@@ -1656,7 +2326,7 @@ fn mask_outside_rounded_rect_idx(
                     if !inside_rounded_rect(x, y, cfg, radius_i64) {
                         let i = (y * w + x) as usize;
                         if i < buf.len() && (!only_modified || buf[i] != TRANSPARENT_COLOR_INDEX) {
-                            buf[i] = margin_pixel_idx(x, y, cfg, margin_idx, palette);
+                            buf[i] = margin_pixel_idx(x, y, cfg, margin_idx, palette_lookup);
                         }
                     }
                 }
@@ -1863,41 +2533,21 @@ fn generate_256_palette(
     palette
 }
 
-fn find_closest_color(color: [u8; 3], palette: &[[u8; 3]; 256]) -> u8 {
-    let mut min_dist = u32::MAX;
-    let mut best_idx = 0;
-    for (idx, pc) in palette
-        .iter()
-        .enumerate()
-        .take(TRANSPARENT_COLOR_INDEX as usize)
-    {
-        let dr = color[0] as i32 - pc[0] as i32;
-        let dg = color[1] as i32 - pc[1] as i32;
-        let db = color[2] as i32 - pc[2] as i32;
-        let dist = (dr * dr + dg * dg + db * db) as u32;
-        if dist < min_dist {
-            min_dist = dist;
-            best_idx = idx;
-        }
-    }
-    best_idx as u8
-}
-
 fn write_gif_frame<W: std::io::Write>(
     encoder: &mut gif::Encoder<W>,
-    curr_indices: &[u8],
+    frame: PendingGifFrame,
     delay_ms: u32,
-    cfg: ViewportConfig,
 ) -> Result<()> {
     let gif_frame = gif::Frame {
-        width: cfg.canvas_w as u16,
-        height: cfg.canvas_h as u16,
-        left: 0,
-        top: 0,
+        width: frame.width,
+        height: frame.height,
+        left: frame.left,
+        top: frame.top,
         delay: ((delay_ms + 5) / 10).max(1) as u16,
-        transparent: Some(TRANSPARENT_COLOR_INDEX),
+        transparent: frame.transparent,
         dispose: gif::DisposalMethod::Keep,
-        buffer: std::borrow::Cow::Borrowed(curr_indices),
+        palette: frame.local_palette,
+        buffer: std::borrow::Cow::Owned(frame.pixels),
         ..Default::default()
     };
 
