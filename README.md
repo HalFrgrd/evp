@@ -35,8 +35,7 @@ evp extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
 - Supports [Kitty extended keycodes](https://sw.kovidgoyal.net/kitty/keyboard-protocol/). e.g:
     - `Ctrl+Shift+Alt+Left`
     - `Command+Alt+PageUp`
-- Supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (RGB, RGBA, and PNG payloads, z-index layering above/below text, and live frame updates — rendered to GIF, 24-bit PNG screenshots, and lossless SVG):
-    ![Kitty Graphics Demo](https://github.com/HalFrgrd/evp/releases/download/assets/kitty_graphics.gif)
+- Supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (RGB, RGBA, and PNG payloads, z-index layering above/below text, and live frame updates — rendered to GIF, 24-bit PNG screenshots, and lossless SVG).
 - Specify full shell path with arguments. e.g.:
     - `Set Shell bash --init-file test.rc`
     - `Set Shell yazi` you can specify any program, not just a shell!
