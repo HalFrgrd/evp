@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 
 use crate::{
-    RawFrame, Recording, RecordingRenderSettings, RenderOptions, SvgOptions,
+    RawFrame, Recording, RecordingRenderSettings, RenderOptions, RunStats, SvgOptions,
     render_gif::{self, GifStreamHandle},
     render_json::{self, JsonStreamHandle},
     render_svg::{self, SvgStreamHandle},
@@ -68,6 +68,10 @@ pub struct RendererHandle {
 
 impl RendererHandle {
     pub fn join(self) -> Result<()> {
+        self.join_with_stats(None)
+    }
+
+    pub fn join_with_stats(self, stats: Option<&RunStats>) -> Result<()> {
         // Destructure so we can explicitly drop `tx` BEFORE joining the
         // backend. `tx` is a clone of the worker's sender; the inner handle
         // holds the original. Both must be dropped for the worker's
@@ -79,7 +83,7 @@ impl RendererHandle {
         match join {
             RendererJoin::Gif(h) => h.join(),
             RendererJoin::Svg(h) => h.join(),
-            RendererJoin::Json(h) => h.join(),
+            RendererJoin::Json(h) => h.join_with_stats(stats),
         }
     }
 }

@@ -338,6 +338,11 @@ pub fn write_tape_script(
             }
             Event::Hide => tape_content.push_str("Hide\n"),
             Event::Show => tape_content.push_str("Show\n"),
+            Event::Resize { cols, rows } => {
+                tape_content.push_str(&format!("Resize {cols} {rows}\n"));
+            }
+            Event::FocusIn => tape_content.push_str("FocusIn\n"),
+            Event::FocusOut => tape_content.push_str("FocusOut\n"),
             Event::Copy(text) => {
                 tape_content.push_str(&format!("Copy \"{}\"\n", escape_double_quoted(text)));
             }

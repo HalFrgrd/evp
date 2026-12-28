@@ -42,8 +42,12 @@ fn synth_recording() -> Recording {
         },
         render_settings: None,
         images: Vec::new(),
+        child_exit_status: None,
+        wait_timeouts: 0,
         frames: vec![Frame::Key {
             t_ms: 0,
+            cols: None,
+            rows: None,
             cursor: Some((2, 0)),
             default_fg: [255, 255, 255],
             default_bg: [0, 0, 0],
@@ -1071,9 +1075,13 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
         },
         render_settings: None,
         images: Vec::new(),
+        child_exit_status: None,
+        wait_timeouts: 0,
         frames: vec![
             Frame::Key {
                 t_ms: 0,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -1086,6 +1094,8 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
             },
             Frame::Key {
                 t_ms: 100,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -1098,6 +1108,8 @@ fn svg_interval_grouping_box_coalescing_and_hoisted_clip_invariants() {
             },
             Frame::Key {
                 t_ms: 200,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,

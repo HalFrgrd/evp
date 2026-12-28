@@ -329,6 +329,25 @@ fn render_from_frames_with_meta(
     opts: &SvgOptions,
     start_time: std::time::Instant,
 ) -> Result<String> {
+    let mut cfg = cfg;
+    if !frames.is_empty() {
+        let max_cols = frames.iter().map(|f| f.cols).max().unwrap_or(cfg.cols);
+        let max_rows = frames.iter().map(|f| f.rows).max().unwrap_or(cfg.rows);
+        if max_cols > cfg.cols || max_rows > cfg.rows {
+            cfg = ViewportConfig::new(
+                max_cols.max(cfg.cols),
+                max_rows.max(cfg.rows),
+                cfg.framerate,
+                cfg.cell_width_px,
+                cfg.cell_height_px,
+                cfg.frame_style,
+                cfg.font_size_px,
+                cfg.char_height_px,
+                cfg.ascent_px,
+                cfg.letter_spacing,
+            );
+        }
+    }
     let canvas_w = cfg.canvas_w;
     let canvas_h = cfg.canvas_h;
 
@@ -379,8 +398,16 @@ fn render_from_frames_with_meta(
         unique_frames.push(frame);
     }
 
-    let cols = unique_frames[0].cols;
-    let rows = unique_frames[0].rows;
+    let cols = unique_frames
+        .iter()
+        .map(|f| f.cols)
+        .max()
+        .unwrap_or(cfg.cols);
+    let rows = unique_frames
+        .iter()
+        .map(|f| f.rows)
+        .max()
+        .unwrap_or(cfg.rows);
     let cols_usize = cols as usize;
     let rows_usize = rows as usize;
     let num_cells = cols_usize * rows_usize;
@@ -390,46 +417,73 @@ fn render_from_frames_with_meta(
     let mut cell_spans: Vec<CellSpan> = Vec::new();
     let mut current: Vec<(CellVisual, u32, [u8; 3])> = Vec::with_capacity(num_cells);
 
-    // Initialize with first frame.
-    let first_visuals = get_frame_visuals(unique_frames[0]);
-    for visual in first_visuals {
-        current.push((visual, unique_frames[0].t_ms, unique_frames[0].default_bg));
+    // Initialize with first frame, padding any cells outside its initial grid
+    // (when a later `Resize` grows the viewport) as blank.
+    let first = unique_frames[0];
+    let first_visuals = get_frame_visuals(first);
+    let first_cols = first.cols as usize;
+    let first_rows = first.rows as usize;
+    for r in 0..rows_usize {
+        for c in 0..cols_usize {
+            let visual = if r < first_rows && c < first_cols {
+                first_visuals[r * first_cols + c].clone()
+            } else {
+                CellVisual {
+                    text: String::new(),
+                    fg: first.default_fg,
+                    bg: first.default_bg,
+                    flags: 0,
+                }
+            };
+            current.push((visual, first.t_ms, first.default_bg));
+        }
     }
 
     // Process subsequent visually distinct frames in-place.
     for &frame in unique_frames.iter().skip(1) {
         let default_bg = frame.default_bg;
+        let f_cols = frame.cols as usize;
+        let f_rows = frame.rows as usize;
         for r in 0..rows_usize {
             let row_off = r * cols_usize;
             let mut last_active: Option<usize> = None;
-            for c in (0..cols_usize).rev() {
-                let cell = &frame.cells[row_off + c];
-                if !cell.text.is_empty() || cell.bg != default_bg {
-                    last_active = Some(c);
-                    break;
+            if r < f_rows {
+                let f_row_off = r * f_cols;
+                for c in (0..f_cols).rev() {
+                    let cell = &frame.cells[f_row_off + c];
+                    if !cell.text.is_empty() || cell.bg != default_bg {
+                        last_active = Some(c);
+                        break;
+                    }
                 }
             }
 
             let mut prev_is_wide = false;
             for c in 0..cols_usize {
                 let idx = row_off + c;
-                let cell = &frame.cells[idx];
-                let (fg, bg) = effective_colors(cell);
-                let eff_text: &str = if cell.text.is_empty()
-                    && last_active.is_some_and(|la| c <= la)
-                    && !prev_is_wide
-                {
-                    " "
+                let (fg, bg, flags, eff_text) = if r < f_rows && c < f_cols {
+                    let cell = &frame.cells[r * f_cols + c];
+                    let (fg, bg) = effective_colors(cell);
+                    let eff_text: &str = if cell.text.is_empty()
+                        && last_active.is_some_and(|la| c <= la)
+                        && !prev_is_wide
+                    {
+                        " "
+                    } else {
+                        cell.text.as_str()
+                    };
+                    prev_is_wide = !cell.text.is_ascii()
+                        && cell.text.chars().next().map(is_wide_char).unwrap_or(false);
+                    (fg, bg, cell.flags, eff_text)
                 } else {
-                    cell.text.as_str()
+                    prev_is_wide = false;
+                    (frame.default_fg, default_bg, 0u8, "")
                 };
-                prev_is_wide = !cell.text.is_ascii()
-                    && cell.text.chars().next().map(is_wide_char).unwrap_or(false);
 
                 let (ref old_visual, start_ms, old_default_bg) = current[idx];
                 let visual_changed = old_visual.fg != fg
                     || old_visual.bg != bg
-                    || old_visual.flags != cell.flags
+                    || old_visual.flags != flags
                     || old_visual.text.as_str() != eff_text;
                 let default_bg_changed = old_visual.bg == old_default_bg
                     && bg == default_bg
@@ -440,7 +494,7 @@ fn render_from_frames_with_meta(
                         text: eff_text.to_string(),
                         fg,
                         bg,
-                        flags: cell.flags,
+                        flags,
                     };
                     let (old_visual, _, _) =
                         std::mem::replace(&mut current[idx], (new_visual, frame.t_ms, default_bg));

@@ -43,12 +43,14 @@ pub mod script;
 pub mod style;
 pub mod telemetry;
 
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use tracing::info;
 
 pub use full_recording::{FullRecording, FullRecordingConfig};
+pub use pty::ChildExitStatus;
 pub use record::record;
 pub use recording::{
     CellChange, CellSnap, Frame, ImageData, ImageLayer, ImagePlacement, RawFrame, RecordedImage,
@@ -98,9 +100,11 @@ pub fn run_and_return_recording(script: &Script) -> Result<RunOutput> {
     });
     let stats = runner::run_with_raw_frame_consumer(script, Some(full_recording.tx.clone()))
         .context("running script with full recording consumer")?;
-    let recording = full_recording
+    let mut recording = full_recording
         .join()
         .context("finalising full recording consumer")?;
+    recording.child_exit_status = stats.child_exit_status;
+    recording.wait_timeouts = stats.wait_timeouts;
     Ok(RunOutput { recording, stats })
 }
 
@@ -133,10 +137,38 @@ pub fn run_and_render_svg(
     .context("running script with svg stream")
 }
 
+struct MultiWriter(Vec<BufWriter<std::fs::File>>);
+
+impl Write for MultiWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for w in &mut self.0 {
+            w.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        for w in &mut self.0 {
+            w.flush()?;
+        }
+        Ok(())
+    }
+}
+
 /// Run a parsed script while streaming one or more renderers in parallel.
 pub fn run_and_render(
     script: &Script,
     renderers: Vec<(renderer::RendererBackend, PathBuf)>,
+) -> Result<RunStats> {
+    run_and_render_with_raw_outputs(script, renderers, Vec::new())
+}
+
+/// Run a parsed script while streaming one or more renderers in parallel and
+/// optionally teeing the raw PTY output stream to one or more `.raw` files.
+pub fn run_and_render_with_raw_outputs(
+    script: &Script,
+    renderers: Vec<(renderer::RendererBackend, PathBuf)>,
+    raw_outputs: Vec<PathBuf>,
 ) -> Result<RunStats> {
     let cfg = {
         let _timer = telemetry::ScopeTimer::new("derive_options_cfg");
@@ -152,14 +184,51 @@ pub fn run_and_render(
         }
     }
 
+    let mut raw_writer = if raw_outputs.is_empty() {
+        None
+    } else {
+        let mut files = Vec::with_capacity(raw_outputs.len());
+        for path in &raw_outputs {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating parent directory for {}", path.display()))?;
+            }
+            let file = std::fs::File::create(path)
+                .with_context(|| format!("creating raw PTY output {}", path.display()))?;
+            files.push(BufWriter::new(file));
+        }
+        Some(MultiWriter(files))
+    };
+
     let raw_frame_consumers = streams
         .iter()
         .map(|(stream, _)| stream.tx.clone())
         .collect();
-    let stats = runner::run_with_raw_frame_consumers(script, raw_frame_consumers)
-        .context("running script with renderer streams")?;
+    let stats = runner::run_with_options(
+        script,
+        raw_frame_consumers,
+        raw_writer.as_mut().map(|w| w as &mut dyn Write),
+    )
+    .context("running script with renderer streams")?;
+
+    if let Some(mut writer) = raw_writer {
+        writer.flush().context("flushing raw PTY output")?;
+        for path in &raw_outputs {
+            match std::fs::metadata(path) {
+                Ok(meta) => {
+                    info!(path = %path.display(), size_bytes = meta.len(), "wrote raw PTY output");
+                }
+                Err(err) => {
+                    info!(path = %path.display(), error = %err, "wrote raw PTY output (could not read file size)");
+                }
+            }
+        }
+    }
+
     for (stream, path) in streams {
-        stream.join().context("finalising renderer stream")?;
+        stream
+            .join_with_stats(Some(&stats))
+            .context("finalising renderer stream")?;
         match std::fs::metadata(&path) {
             Ok(meta) => {
                 info!(path = %path.display(), size_bytes = meta.len(), "render thread finished");

@@ -201,6 +201,13 @@ pub enum Event {
         pixel_coords: Option<(u16, u16)>,
         mods: ModSet,
     },
+    /// Resize the terminal grid and PTY window mid-session (triggers libghostty
+    /// reflow, mode 2048 in-band size report if enabled, and `SIGWINCH`).
+    Resize { cols: u16, rows: u16 },
+    /// Send a focus-gained report (`CSI I`) when DEC mode 1004 is active.
+    FocusIn,
+    /// Send a focus-lost report (`CSI O`) when DEC mode 1004 is active.
+    FocusOut,
 }
 
 /// Scope for `Wait`.

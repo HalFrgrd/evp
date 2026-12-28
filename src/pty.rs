@@ -8,12 +8,14 @@
 
 use std::{
     ffi::OsString,
+    io::Write,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
         unix::process::CommandExt,
     },
     path::PathBuf,
     process::Command,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +28,7 @@ use nix::{
     sys::{signal, wait},
     unistd::Pid,
 };
+use serde::{Deserialize, Serialize};
 
 /// Maximum bytes drained from the PTY per scheduler iteration so a flood
 /// (e.g. `yes` or stress output) cannot starve frame deadlines or `Wait` timeouts.
@@ -306,13 +309,27 @@ impl Pty {
     /// (up to `MAX_DRAIN_BYTES_PER_TICK` so continuous floods cannot starve
     /// frame deadlines or scheduled events).
     pub fn drain_into(&self, term: &mut Terminal<'_>) -> Result<(), PtyError> {
+        self.drain_into_with_tap(term, None)
+    }
+
+    /// Like [`Self::drain_into`], optionally teeing every raw byte read from
+    /// the PTY master into `raw_tap`.
+    pub fn drain_into_with_tap(
+        &self,
+        term: &mut Terminal<'_>,
+        mut raw_tap: Option<&mut dyn Write>,
+    ) -> Result<(), PtyError> {
         let mut buf = [0u8; 8192];
         let mut drained = 0usize;
         while drained < MAX_DRAIN_BYTES_PER_TICK {
             match nix::unistd::read(&self.0, &mut buf) {
                 Ok(0) => return Err(PtyError::EndOfStream),
                 Ok(n) => {
-                    term.vt_write(&buf[..n]);
+                    let chunk = &buf[..n];
+                    term.vt_write(chunk);
+                    if let Some(tap) = raw_tap.as_mut() {
+                        let _ = tap.write_all(chunk);
+                    }
                     drained += n;
                 }
                 Err(Errno::EAGAIN) => return Ok(()),
@@ -374,6 +391,18 @@ fn parse_shell_command(input: &str) -> Result<Vec<String>> {
     shell_words::split(input).with_context(|| format!("invalid shell command: `{input}`"))
 }
 
+/// Observed termination status of the spawned PTY child shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChildExitStatus {
+    /// Child exited normally with an exit code.
+    Exited { code: i32 },
+    /// Child was terminated by a signal (e.g. `SIGSEGV = 11`).
+    Signaled { signal: i32 },
+    /// Child was still running when the tape finished and was terminated by `evp`.
+    KilledByEvp,
+}
+
 /// Lifecycle wrapper that ensures we terminate the entire PTY process group and
 /// reap the child on drop.
 pub enum Child {
@@ -382,8 +411,59 @@ pub enum Child {
 }
 
 impl Child {
-    pub fn kill_and_reap(&mut self) {
+    /// Non-blocking check for whether the child has already terminated.
+    /// If it has, reaps it (and sends `SIGKILL` to its process group so no
+    /// background descendants survive) and returns its exit status.
+    pub fn try_reap(&mut self) -> Option<ChildExitStatus> {
+        let Child::Active(pid) = *self else {
+            return None;
+        };
+        loop {
+            match wait::waitpid(pid, Some(wait::WaitPidFlag::WNOHANG)) {
+                Ok(wait::WaitStatus::Exited(_, code)) => {
+                    std::mem::forget(std::mem::replace(self, Child::Reaped));
+                    let _ = signal::killpg(pid, signal::Signal::SIGKILL);
+                    return Some(ChildExitStatus::Exited { code });
+                }
+                Ok(wait::WaitStatus::Signaled(_, sig, _)) => {
+                    std::mem::forget(std::mem::replace(self, Child::Reaped));
+                    let _ = signal::killpg(pid, signal::Signal::SIGKILL);
+                    return Some(ChildExitStatus::Signaled { signal: sig as i32 });
+                }
+                Ok(wait::WaitStatus::StillAlive) | Ok(_) => return None,
+                Err(Errno::EINTR) => continue,
+                Err(_) => {
+                    std::mem::forget(std::mem::replace(self, Child::Reaped));
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Wait briefly for a child whose PTY slave just closed (`EndOfStream`) to
+    /// finish transitioning to a zombie so we observe its true exit code /
+    /// signal, falling back to [`Self::kill_and_reap`] if it does not exit
+    /// within `grace`.
+    pub fn reap_after_eof(&mut self, grace: Duration) -> ChildExitStatus {
+        let deadline = Instant::now() + grace;
+        loop {
+            if let Some(status) = self.try_reap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                return self.kill_and_reap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn kill_and_reap(&mut self) -> ChildExitStatus {
         if let Child::Active(pid) = *self {
+            // If the child already exited on its own before we kill it,
+            // preserve that exit status instead of reporting `KilledByEvp`.
+            if let Some(status) = self.try_reap() {
+                return status;
+            }
             // Replace `*self` with `Reaped` and forget the previous `Active`
             // value so overwriting `*self` does not recursively invoke `Drop`.
             std::mem::forget(std::mem::replace(self, Child::Reaped));
@@ -392,14 +472,27 @@ impl Child {
             // do not survive as orphans holding the slave PTY open.
             let _ = signal::killpg(pid, signal::Signal::SIGKILL);
             let _ = signal::kill(pid, signal::Signal::SIGKILL);
-            while let Err(Errno::EINTR) = wait::waitpid(pid, None) {}
+            loop {
+                match wait::waitpid(pid, None) {
+                    Ok(wait::WaitStatus::Exited(_, code)) => {
+                        return ChildExitStatus::Exited { code };
+                    }
+                    Ok(wait::WaitStatus::Signaled(_, sig, _)) if sig != signal::Signal::SIGKILL => {
+                        return ChildExitStatus::Signaled { signal: sig as i32 };
+                    }
+                    Ok(_) => return ChildExitStatus::KilledByEvp,
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => return ChildExitStatus::KilledByEvp,
+                }
+            }
         }
+        ChildExitStatus::KilledByEvp
     }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        self.kill_and_reap();
+        let _ = self.kill_and_reap();
     }
 }
 

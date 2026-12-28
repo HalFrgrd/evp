@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     FrameStyle, Theme,
     kitty::{decode_png_base64_to_rgba, encode_rgba_crop_to_png_base64},
+    pty::ChildExitStatus,
     render_common::{RenderOptions, ViewportConfig},
 };
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// A single colored cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +186,12 @@ pub struct CellChange {
 pub enum Frame {
     Key {
         t_ms: u32,
+        /// Optional grid dimensions for this keyframe when different from
+        /// [`Recording::cols`] / [`Recording::rows`] (e.g. after `Resize`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u16>,
         cursor: Option<(u16, u16)>,
         default_fg: [u8; 3],
         default_bg: [u8; 3],
@@ -328,6 +339,12 @@ pub struct Recording {
     /// Deduplicated terminal graphics images referenced by frame `image_placements`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<RecordedImage>,
+    /// Termination status of the spawned PTY child shell (if known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_exit_status: Option<ChildExitStatus>,
+    /// Number of `Wait` directives that timed out during the run.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub wait_timeouts: u64,
     pub frames: Vec<Frame>,
 }
 
@@ -391,6 +408,8 @@ impl RecordingBuilder {
         if is_key {
             self.frames.push(Frame::Key {
                 t_ms: frame.t_ms,
+                cols: (frame.cols != self.cfg.viewport.cols).then_some(frame.cols),
+                rows: (frame.rows != self.cfg.viewport.rows).then_some(frame.rows),
                 cursor: frame.cursor,
                 default_fg: frame.default_fg,
                 default_bg: frame.default_bg,
@@ -445,6 +464,8 @@ impl RecordingBuilder {
             frame_style: self.cfg.viewport.frame_style,
             render_settings: self.cfg.render_settings,
             images: self.images,
+            child_exit_status: None,
+            wait_timeouts: 0,
             frames: self.frames,
         }
     }
@@ -479,7 +500,6 @@ impl Recording {
     /// Reconstruct a dense [`RawFrame`] for `index` by replaying diffs from
     /// the most recent keyframe at or before it. Used by the renderer.
     pub fn reconstruct(&self, index: usize) -> Option<RawFrame> {
-        let total = (self.cols as usize) * (self.rows as usize);
         // Find most recent keyframe.
         let mut keyframe_idx = None;
         for i in (0..=index).rev() {
@@ -489,6 +509,8 @@ impl Recording {
             }
         }
         let key_i = keyframe_idx?;
+        let key_cols;
+        let key_rows;
         let mut cells: Vec<CellSnap>;
         let mut t_ms;
         let mut cursor;
@@ -502,6 +524,8 @@ impl Recording {
         match &self.frames[key_i] {
             Frame::Key {
                 t_ms: t,
+                cols: c_opt,
+                rows: r_opt,
                 cursor: c,
                 default_fg: dfg,
                 default_bg: dbg,
@@ -512,6 +536,8 @@ impl Recording {
                 image_placements: imgs,
                 cells: cs,
             } => {
+                key_cols = c_opt.unwrap_or(self.cols);
+                key_rows = r_opt.unwrap_or(self.rows);
                 cells = cs.clone();
                 t_ms = *t;
                 cursor = *c;
@@ -525,6 +551,7 @@ impl Recording {
             }
             Frame::Diff { .. } => unreachable!(),
         }
+        let total = (key_cols as usize) * (key_rows as usize);
         if cells.len() != total {
             return None;
         }
@@ -573,8 +600,8 @@ impl Recording {
         }
         Some(RawFrame {
             t_ms,
-            cols: self.cols,
-            rows: self.rows,
+            cols: key_cols,
+            rows: key_rows,
             cells,
             cursor,
             default_fg,
@@ -600,7 +627,6 @@ impl Recording {
         ReconstructIter {
             rec: self,
             idx: 0,
-            total: (self.cols as usize) * (self.rows as usize),
             decoded_images,
             state: None,
         }
@@ -611,7 +637,6 @@ impl Recording {
 pub struct ReconstructIter<'a> {
     rec: &'a Recording,
     idx: usize,
-    total: usize,
     decoded_images: HashMap<u64, Arc<ImageData>>,
     state: Option<RawFrame>,
 }
@@ -638,6 +663,8 @@ impl Iterator for ReconstructIter<'_> {
         match frame {
             Frame::Key {
                 t_ms,
+                cols,
+                rows,
                 cursor,
                 default_fg,
                 default_bg,
@@ -648,15 +675,18 @@ impl Iterator for ReconstructIter<'_> {
                 image_placements,
                 cells,
             } => {
-                if cells.len() != self.total {
+                let key_cols = cols.unwrap_or(self.rec.cols);
+                let key_rows = rows.unwrap_or(self.rec.rows);
+                let total = (key_cols as usize) * (key_rows as usize);
+                if cells.len() != total {
                     self.state = None;
                     return Some(None);
                 }
                 let images = self.frame_images_for(image_placements);
                 let raw = RawFrame {
                     t_ms: *t_ms,
-                    cols: self.rec.cols,
-                    rows: self.rec.rows,
+                    cols: key_cols,
+                    rows: key_rows,
                     cells: cells.clone(),
                     cursor: *cursor,
                     default_fg: *default_fg,
@@ -710,5 +740,90 @@ impl Iterator for ReconstructIter<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.rec.frames.len().saturating_sub(self.idx);
         (rem, Some(rem))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_raw(t_ms: u32, cols: u16, rows: u16, label: &str) -> RawFrame {
+        let fg = [255, 255, 255];
+        let bg = [0, 0, 0];
+        let mut cells = vec![CellSnap::blank(fg, bg); cols as usize * rows as usize];
+        for (i, ch) in label.chars().enumerate() {
+            if i < cells.len() {
+                cells[i].text = ch.to_string();
+            }
+        }
+        RawFrame {
+            t_ms,
+            cols,
+            rows,
+            cells,
+            cursor: Some((0, 0)),
+            default_fg: fg,
+            default_bg: bg,
+            cursor_color: None,
+            cursor_accent: None,
+            mouse_cursor: None,
+            title: None,
+            image_placements: Vec::new(),
+            images: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn recording_round_trips_mid_stream_resize_keyframes() {
+        let cfg = RecordingConfig {
+            viewport: ViewportConfig::new(
+                10,
+                4,
+                30,
+                8,
+                16,
+                FrameStyle::default(),
+                16.0,
+                16,
+                12,
+                0.0,
+            ),
+            keyframe_interval: 100,
+            render_settings: None,
+        };
+        let mut builder = RecordingBuilder::new(cfg);
+        builder.push_raw(make_raw(0, 10, 4, "INIT"));
+        builder.push_raw(make_raw(33, 10, 4, "INIT2"));
+        builder.push_raw(make_raw(66, 6, 3, "SHRINK"));
+        builder.push_raw(make_raw(99, 6, 3, "SHRNK2"));
+        builder.push_raw(make_raw(132, 14, 6, "GROWN"));
+
+        let mut rec = builder.finish();
+        rec.child_exit_status = Some(ChildExitStatus::Exited { code: 0 });
+        rec.wait_timeouts = 1;
+
+        let json = serde_json::to_vec(&rec).unwrap();
+        let decoded: Recording = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            decoded.child_exit_status,
+            Some(ChildExitStatus::Exited { code: 0 })
+        );
+        assert_eq!(decoded.wait_timeouts, 1);
+
+        let expected_dims = [(10, 4), (10, 4), (6, 3), (6, 3), (14, 6)];
+        for (i, (ec, er)) in expected_dims.iter().enumerate() {
+            let f = decoded.reconstruct(i).expect("reconstruct frame");
+            assert_eq!((f.cols, f.rows), (*ec, *er), "reconstruct({i})");
+            assert_eq!(f.cells.len(), (*ec as usize) * (*er as usize));
+        }
+
+        let iter_dims: Vec<(u16, u16)> = decoded
+            .reconstruct_iter()
+            .map(|f| {
+                let f = f.expect("reconstruct_iter frame");
+                (f.cols, f.rows)
+            })
+            .collect();
+        assert_eq!(iter_dims, expected_dims);
     }
 }

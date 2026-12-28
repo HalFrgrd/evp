@@ -141,11 +141,12 @@ evp supports a superset of VHS `.tape` script language. Below is a complete temp
 <!-- START_REF_SCRIPT -->
 ```tape
 # --- Output & Dependencies ---
-Output demo.gif                     # Target output file (supports .gif, .svg, .svgz, .json, .stats)
+Output demo.gif                     # Target output file (supports .gif, .svg, .svgz, .json, .stats, .raw)
 Output demo.json                    # Multiple outputs are supported. You can use the `--output demo.svg` flag also.
 Output demo.svg                     # Recommended
 Output demo.svgz                    # gzip-compressed svg, less widely supported
-Output demo.stats                   # Reports performance stats about the rendering process
+Output demo.stats                   # Reports performance stats, wait timeouts, and child exit status
+Output demo.raw                     # Tees raw PTY output bytes (escape sequences included) for protocol tests
 Require curl                        # Assert that curl is available on system PATH
 Source common.tape                  # Inline another tape file
 
@@ -191,6 +192,9 @@ Env PS1 "$ "                        # Set environment variables for the shell pr
 Sleep 1s                            # Pause playback for a duration (e.g. 500ms, 1.5s, 2m)
 Hide                                # Hide subsequent commands from recording output
 Show                                # Resume recording commands to output files
+Resize 120 40                       # Resize terminal grid to <cols> <rows> mid-session (sends SIGWINCH + mode 2048 report)
+FocusIn                             # Send focus-gained report (CSI I) if focus reporting (mode 1004) is enabled
+FocusOut                            # Send focus-lost report (CSI O) if focus reporting (mode 1004) is enabled
 Screenshot frame.png                # Capture the current terminal window frame as PNG, SVG, SVGZ, JSON, TXT, or ASCII
 Screenshot frame.svg
 Screenshot frame.svgz

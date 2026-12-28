@@ -122,6 +122,8 @@ fn base_recording(cols: u16, rows: u16, frame_style: FrameStyle, frames: Vec<Fra
         frame_style,
         render_settings: None,
         images: Vec::new(),
+        child_exit_status: None,
+        wait_timeouts: 0,
         frames,
     }
 }
@@ -163,6 +165,8 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
         vec![
             Frame::Key {
                 t_ms: 0,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -175,6 +179,8 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
             },
             Frame::Key {
                 t_ms: 100,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -188,6 +194,8 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
             // Visually identical duplicate frame — must be skipped and folded into delay.
             Frame::Key {
                 t_ms: 200,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -201,6 +209,8 @@ fn gif_tight_bbox_and_delta_compositing_exact() {
             // Clear '!' back to blank — final composited image must match frame 0 exactly.
             Frame::Key {
                 t_ms: 300,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -271,6 +281,8 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
         vec![
             Frame::Key {
                 t_ms: 0,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -284,6 +296,8 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
             // Drag ripple overlapping window bar, rounded corner, padding, margin, and text!
             Frame::Key {
                 t_ms: 100,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -297,6 +311,8 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
             // Move pointer to middle of screen.
             Frame::Key {
                 t_ms: 200,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -310,6 +326,8 @@ fn gif_mouse_cursor_and_ripple_erase_leaves_no_trails() {
             // Hide mouse completely: canvas must return to frame 0 cleanly.
             Frame::Key {
                 t_ms: 300,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -414,6 +432,8 @@ fn gif_wide_char_overwrite_and_clear_leaves_no_slivers() {
         vec![
             Frame::Key {
                 t_ms: 0,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -426,6 +446,8 @@ fn gif_wide_char_overwrite_and_clear_leaves_no_slivers() {
             },
             Frame::Key {
                 t_ms: 100,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: fg,
                 default_bg: bg,
@@ -487,6 +509,8 @@ fn gif_window_shadow_and_rings_invariants() {
         style,
         vec![Frame::Key {
             t_ms: 0,
+            cols: None,
+            rows: None,
             cursor: None,
             default_fg: fg,
             default_bg: bg,

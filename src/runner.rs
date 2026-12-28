@@ -11,7 +11,12 @@
 //!   directly from the runner via bounded non-blocking channels.
 
 use easing_function::easings::StandardEasing;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -20,6 +25,7 @@ use libghostty_vt::{
     Error as GhosttyError, Terminal,
     color::Rgb,
     effect,
+    focus::Event as FocusEvent,
     key::KittyKeyFlags,
     mode::Mode,
     point::{Coordinate, Point},
@@ -36,7 +42,7 @@ use crate::{
     FrameStyle,
     keys::{KeyTranslator, MouseEncodeRequest, MouseTranslator},
     kitty::{KittyCaptureState, configure_kitty_graphics, ensure_png_decoder_installed},
-    pty::{Pty, PtyError, PtySize},
+    pty::{ChildExitStatus, Pty, PtyError, PtySize},
     recording::{CellSnap, MouseState, RawFrame, RecordedImage, style_flags},
     render_common::ViewportConfig,
     render_gif::measure_cell_px,
@@ -45,12 +51,40 @@ use crate::{
     },
 };
 
+/// Shared mutable `(cols, rows)` cell dimensions updated on `Event::Resize` so
+/// libghostty's `OnSize` effect callback always reports the live grid size.
+#[derive(Clone)]
+pub(crate) struct SharedTerminalSize {
+    cols: Arc<AtomicU16>,
+    rows: Arc<AtomicU16>,
+}
+
+impl SharedTerminalSize {
+    pub(crate) fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols: Arc::new(AtomicU16::new(cols)),
+            rows: Arc::new(AtomicU16::new(rows)),
+        }
+    }
+
+    pub(crate) fn set(&self, cols: u16, rows: u16) {
+        self.cols.store(cols, Ordering::Relaxed);
+        self.rows.store(rows, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> (u16, u16) {
+        (
+            self.cols.load(Ordering::Relaxed),
+            self.rows.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Shared libghostty-vt effect handler that forwards PTY write-backs, answers
 /// XTWINOPS / mode-2048 pixel and cell size queries, and logs window title changes.
 pub(crate) struct TerminalEffectHandler {
     pty: Pty,
-    cols: u16,
-    rows: u16,
+    size: SharedTerminalSize,
     cell_width_px: u32,
     cell_height_px: u32,
 }
@@ -58,15 +92,13 @@ pub(crate) struct TerminalEffectHandler {
 impl TerminalEffectHandler {
     pub(crate) fn new(
         pty: Pty,
-        cols: u16,
-        rows: u16,
+        size: SharedTerminalSize,
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Self {
         Self {
             pty,
-            cols,
-            rows,
+            size,
             cell_width_px,
             cell_height_px,
         }
@@ -81,9 +113,10 @@ impl effect::OnPtyWrite for TerminalEffectHandler {
 
 impl effect::OnSize for TerminalEffectHandler {
     fn on_size(&mut self, _terminal: &Terminal<'_>) -> Option<SizeReportSize> {
+        let (cols, rows) = self.size.get();
         Some(SizeReportSize {
-            rows: self.rows,
-            columns: self.cols,
+            rows,
+            columns: cols,
             cell_width: self.cell_width_px,
             cell_height: self.cell_height_px,
         })
@@ -108,8 +141,9 @@ pub(crate) fn init_terminal(
     cell_height_px: u32,
     pty_clone: Pty,
     theme: &crate::Theme,
-) -> Result<(Terminal<'static>, TerminalStateTracker)> {
+) -> Result<(Terminal<'static>, TerminalStateTracker, SharedTerminalSize)> {
     ensure_png_decoder_installed();
+    let shared_size = SharedTerminalSize::new(cols, rows);
     let mut terminal = Terminal::new(cols, rows)?;
     terminal.set_scrollback_max_lines(1000)?;
     terminal.resize(cols, rows, cell_width_px, cell_height_px)?;
@@ -117,8 +151,7 @@ pub(crate) fn init_terminal(
     terminal
         .register_effects(TerminalEffectHandler::new(
             pty_clone,
-            cols,
-            rows,
+            shared_size.clone(),
             cell_width_px,
             cell_height_px,
         ))?
@@ -129,7 +162,7 @@ pub(crate) fn init_terminal(
     let mut state_tracker = TerminalStateTracker::new();
     state_tracker.update_and_log(&terminal);
     apply_theme(&mut terminal, theme)?;
-    Ok((terminal, state_tracker))
+    Ok((terminal, state_tracker, shared_size))
 }
 
 /// Output of [`crate::run_and_return_recording`].
@@ -147,6 +180,10 @@ pub struct RunStats {
     pub raw_frame_consumer_count: usize,
     pub max_raw_frame_consumer_queue_len: usize,
     pub raw_frame_consumer_dropped_frames: u64,
+    /// Number of `Wait` events whose deadline elapsed before matching.
+    pub wait_timeouts: u64,
+    /// Termination status of the spawned PTY child shell.
+    pub child_exit_status: Option<ChildExitStatus>,
 }
 
 impl RunStats {
@@ -292,6 +329,16 @@ pub fn run_with_raw_frame_consumers(
     script: &Script,
     raw_frame_consumers: Vec<Sender<RawFrame>>,
 ) -> Result<RunStats> {
+    run_with_options(script, raw_frame_consumers, None)
+}
+
+/// Run the script, mirroring dense raw frames into `raw_frame_consumers` and
+/// optionally teeing all raw PTY output bytes into `raw_pty_writer`.
+pub fn run_with_options(
+    script: &Script,
+    raw_frame_consumers: Vec<Sender<RawFrame>>,
+    mut raw_pty_writer: Option<&mut dyn Write>,
+) -> Result<RunStats> {
     let _timer = crate::telemetry::ScopeTimer::new("runner_execution");
     {
         let _timer_req = crate::telemetry::ScopeTimer::new("enforce_require");
@@ -301,19 +348,21 @@ pub fn run_with_raw_frame_consumers(
         let _timer_derive = crate::telemetry::ScopeTimer::new("derive_options_runner");
         derive_options(&script.settings)
     };
+    let mut current_cols = opts.cols;
+    let mut current_rows = opts.rows;
     let pty_size = PtySize {
-        cols: opts.cols,
-        rows: opts.rows,
-        px_w: u32::from(opts.cols)
+        cols: current_cols,
+        rows: current_rows,
+        px_w: u32::from(current_cols)
             .saturating_mul(opts.cell_width_px)
             .min(u32::from(u16::MAX)) as u16,
-        px_h: u32::from(opts.rows)
+        px_h: u32::from(current_rows)
             .saturating_mul(opts.cell_height_px)
             .min(u32::from(u16::MAX)) as u16,
     };
 
-    info!(cols = opts.cols, rows = opts.rows, "spawning pty");
-    let (pty, _child) = Pty::spawn(
+    info!(cols = current_cols, rows = current_rows, "spawning pty");
+    let (pty, mut child) = Pty::spawn(
         script.settings.shell.as_deref(),
         &script.env,
         pty_size,
@@ -321,9 +370,9 @@ pub fn run_with_raw_frame_consumers(
     )
     .context("spawning pty")?;
 
-    let (mut terminal, mut state_tracker) = init_terminal(
-        opts.cols,
-        opts.rows,
+    let (mut terminal, mut state_tracker, shared_size) = init_terminal(
+        current_cols,
+        current_rows,
         opts.cell_width_px,
         opts.cell_height_px,
         pty.try_clone()?,
@@ -367,6 +416,8 @@ pub fn run_with_raw_frame_consumers(
     let mut captured_frames: u64 = 0;
     let mut max_raw_frame_consumer_queue_len: usize = 0;
     let mut raw_frame_consumer_dropped_frames: u64 = 0;
+    let mut wait_timeouts: u64 = 0;
+    let mut pty_eof = false;
 
     let total_actions = timeline.len();
     let mut next_decile: u32 = 10;
@@ -377,10 +428,14 @@ pub fn run_with_raw_frame_consumers(
 
     loop {
         // 1. Drain available PTY output.
-        match pty.drain_into(&mut terminal) {
+        match pty.drain_into_with_tap(
+            &mut terminal,
+            raw_pty_writer.as_mut().map(|w| &mut **w as &mut dyn Write),
+        ) {
             Ok(()) => {}
             Err(PtyError::EndOfStream) => {
                 debug!("pty closed");
+                pty_eof = true;
                 break;
             }
             Err(e) => return Err(anyhow::anyhow!(e)),
@@ -397,6 +452,7 @@ pub fn run_with_raw_frame_consumers(
                 true
             } else if now >= w.deadline {
                 warn!(pattern = %w.pattern, "wait timed out");
+                wait_timeouts += 1;
                 true
             } else {
                 false
@@ -459,8 +515,11 @@ pub fn run_with_raw_frame_consumers(
                     pty: &pty,
                     translator: &mut translator,
                     mouse_translator: &mut mouse_translator,
-                    terminal: &terminal,
+                    terminal: &mut terminal,
                     opts: &opts,
+                    current_cols: &mut current_cols,
+                    current_rows: &mut current_rows,
+                    shared_size: &shared_size,
                     hidden: &mut hidden,
                     wait_state: &mut wait_state,
                     clipboard: &mut clipboard,
@@ -488,8 +547,8 @@ pub fn run_with_raw_frame_consumers(
                         &mut kitty_capture,
                         &mut terminal,
                         recorded_at,
-                        opts.cols,
-                        opts.rows,
+                        current_cols,
+                        current_rows,
                         opts.cell_width_px,
                         opts.cell_height_px,
                         script.settings.cursor_blink,
@@ -568,6 +627,56 @@ pub fn run_with_raw_frame_consumers(
         }
     }
 
+    // If the PTY closed before a single frame deadline elapsed (e.g. shell
+    // exited or crashed during startup), emit one snapshot so JSON/GIF/SVG
+    // renderers still receive a valid recording instead of zero frames.
+    if pty_eof && !hidden && captured_frames == 0 {
+        let recorded_at = start.elapsed().saturating_sub(skipped_recording_time);
+        if let Ok((mut frame, _)) = capture(
+            &mut render_state,
+            &mut row_it,
+            &mut cell_it,
+            &mut kitty_capture,
+            &mut terminal,
+            recorded_at,
+            current_cols,
+            current_rows,
+            opts.cell_width_px,
+            opts.cell_height_px,
+            script.settings.cursor_blink,
+            &mut last_cursor_moved_at,
+            &mut prev_cursor_pos,
+            script.settings.theme.cursor_accent_rgb().ok().flatten(),
+        ) {
+            frame.mouse_cursor = resolve_mouse_position(start.elapsed(), &mouse_segments);
+            expected_frames += 1;
+            captured_frames += 1;
+            for consumer in &raw_frame_consumers {
+                let consumer_len = consumer.len();
+                if consumer_len > max_raw_frame_consumer_queue_len {
+                    max_raw_frame_consumer_queue_len = consumer_len;
+                }
+                match consumer.try_send(frame.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        raw_frame_consumer_dropped_frames += 1;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {}
+                }
+            }
+        }
+    }
+
+    if let Some(tap) = raw_pty_writer.as_mut() {
+        let _ = tap.flush();
+    }
+
+    let child_exit_status = if pty_eof {
+        Some(child.reap_after_eof(Duration::from_millis(250)))
+    } else {
+        Some(child.kill_and_reap())
+    };
+
     let raw_frame_consumer_count = raw_frame_consumers.len();
     drop(raw_frame_consumers);
     let stats = RunStats {
@@ -576,6 +685,8 @@ pub fn run_with_raw_frame_consumers(
         raw_frame_consumer_count,
         max_raw_frame_consumer_queue_len,
         raw_frame_consumer_dropped_frames,
+        wait_timeouts,
+        child_exit_status,
     };
     if raw_frame_consumer_dropped_frames > 0 {
         warn!(
@@ -589,6 +700,8 @@ pub fn run_with_raw_frame_consumers(
         raw_frame_consumer_count,
         max_raw_frame_consumer_queue_len = stats.max_raw_frame_consumer_queue_len,
         raw_frame_consumer_dropped_frames = stats.raw_frame_consumer_dropped_frames,
+        wait_timeouts = stats.wait_timeouts,
+        child_exit_status = ?stats.child_exit_status,
         "pipeline stats"
     );
     info!("runner thread finished");
@@ -894,7 +1007,10 @@ pub(crate) fn build_timeline(
             | Event::Copy(_)
             | Event::Paste
             | Event::Hide
-            | Event::Show => out.push(Scheduled {
+            | Event::Show
+            | Event::Resize { .. }
+            | Event::FocusIn
+            | Event::FocusOut => out.push(Scheduled {
                 at: cursor,
                 event: ev.clone(),
             }),
@@ -1209,8 +1325,11 @@ struct ExecuteContext<'a, 't> {
     pty: &'a Pty,
     translator: &'a mut KeyTranslator<'t>,
     mouse_translator: &'a mut MouseTranslator<'t>,
-    terminal: &'a Terminal<'t>,
+    terminal: &'a mut Terminal<'t>,
     opts: &'a ViewportConfig,
+    current_cols: &'a mut u16,
+    current_rows: &'a mut u16,
+    shared_size: &'a SharedTerminalSize,
     hidden: &'a mut bool,
     wait_state: &'a mut Option<WaitState>,
     clipboard: &'a mut String,
@@ -1273,6 +1392,46 @@ fn execute_event(event: &Event, ctx: &mut ExecuteContext<'_, '_>) -> Result<()> 
         }
         Event::Hide => *ctx.hidden = true,
         Event::Show => *ctx.hidden = false,
+        Event::Resize { cols, rows } => {
+            let cols = *cols;
+            let rows = *rows;
+            *ctx.current_cols = cols;
+            *ctx.current_rows = rows;
+            ctx.shared_size.set(cols, rows);
+            ctx.terminal
+                .resize(cols, rows, ctx.opts.cell_width_px, ctx.opts.cell_height_px)
+                .context("resizing libghostty terminal")?;
+            let px_w = u32::from(cols)
+                .saturating_mul(ctx.opts.cell_width_px)
+                .min(u32::from(u16::MAX)) as u16;
+            let px_h = u32::from(rows)
+                .saturating_mul(ctx.opts.cell_height_px)
+                .min(u32::from(u16::MAX)) as u16;
+            ctx.pty.resize(PtySize {
+                cols,
+                rows,
+                px_w,
+                px_h,
+            });
+            debug!(cols, rows, px_w, px_h, "resized terminal and pty");
+        }
+        Event::FocusIn | Event::FocusOut => {
+            if ctx.terminal.mode(Mode::FOCUS_EVENT).unwrap_or(false) {
+                let fe = if matches!(event, Event::FocusIn) {
+                    FocusEvent::Gained
+                } else {
+                    FocusEvent::Lost
+                };
+                let mut buf = [0u8; 8];
+                let n = fe.encode(&mut buf)?;
+                ctx.pty.write(&buf[..n]);
+            } else {
+                debug!(
+                    ?event,
+                    "focus reporting (mode 1004) disabled; skipping focus event"
+                );
+            }
+        }
         Event::MouseInput {
             action,
             button,
@@ -1289,8 +1448,8 @@ fn execute_event(event: &Event, ctx: &mut ExecuteContext<'_, '_>) -> Result<()> 
                     row: *row,
                     pixel_coords: *pixel_coords,
                     mods: *mods,
-                    cols: ctx.opts.cols,
-                    rows: ctx.opts.rows,
+                    cols: *ctx.current_cols,
+                    rows: *ctx.current_rows,
                     cell_width_px: ctx.opts.cell_width_px,
                     cell_height_px: ctx.opts.cell_height_px,
                 },
@@ -1434,8 +1593,12 @@ fn write_screenshot(frame: &RawFrame, script: &Script, path: &std::path::Path) -
                 &script.settings,
             )),
             images,
+            child_exit_status: None,
+            wait_timeouts: 0,
             frames: vec![crate::recording::Frame::Key {
                 t_ms: 0,
+                cols: None,
+                rows: None,
                 cursor: frame.cursor,
                 default_fg: frame.default_fg,
                 default_bg: frame.default_bg,
@@ -1782,6 +1945,7 @@ pub struct TerminalStateTracker {
     prev_mouse_shape: Option<libghostty_vt::mouse::Shape>,
     prev_screen: Option<libghostty_vt::screen::Screen>,
     prev_bracketed_paste: Option<bool>,
+    prev_focus_reporting: Option<bool>,
     prev_cursor_visible: Option<bool>,
 }
 
@@ -1900,7 +2064,23 @@ impl TerminalStateTracker {
             self.prev_bracketed_paste = Some(bracketed_paste);
         }
 
-        // 6. Cursor visible
+        // 6. Focus reporting (mode 1004)
+        let focus_reporting = terminal.mode(Mode::FOCUS_EVENT).unwrap_or(false);
+        if self.prev_focus_reporting != Some(focus_reporting) {
+            if self.prev_focus_reporting.is_some() {
+                info!(
+                    "Program changed focus reporting mode to: {}",
+                    if focus_reporting {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+            }
+            self.prev_focus_reporting = Some(focus_reporting);
+        }
+
+        // 7. Cursor visible
         if let Ok(visible) = terminal.is_cursor_visible()
             && self.prev_cursor_visible != Some(visible)
         {

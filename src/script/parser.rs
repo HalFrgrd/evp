@@ -224,14 +224,15 @@ fn parse_line(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase());
             match ext.as_deref() {
-                Some("gif") | Some("svg") | Some("svgz") | Some("json") | Some("stats") => {}
+                Some("gif") | Some("svg") | Some("svgz") | Some("json") | Some("stats")
+                | Some("raw") => {}
                 Some(other) => bail!(
                     "Output `{path}` has unsupported extension `.{other}`. \
-                     evp currently writes `.gif`, `.svg`, `.svgz`, `.json`, or `.stats` only."
+                     evp currently writes `.gif`, `.svg`, `.svgz`, `.json`, `.stats`, or `.raw` only."
                 ),
                 None => bail!(
                     "Output `{path}` has no extension. evp picks the renderer from the extension; \
-                     use `.gif`, `.svg`, or `.json`."
+                     use `.gif`, `.svg`, `.json`, `.stats`, or `.raw`."
                 ),
             }
             script.outputs.push(path);
@@ -259,6 +260,26 @@ fn parse_line(
         }
         "Hide" => script.events.push(Event::Hide),
         "Show" => script.events.push(Event::Show),
+        "Resize" => {
+            if rest.len() != 2 {
+                bail!("Resize expects <cols> <rows>");
+            }
+            let cols = parse_nonzero_u16(&rest[0], "Resize cols")?;
+            let rows = parse_nonzero_u16(&rest[1], "Resize rows")?;
+            script.events.push(Event::Resize { cols, rows });
+        }
+        "FocusIn" => {
+            if !rest.is_empty() {
+                bail!("FocusIn does not take arguments");
+            }
+            script.events.push(Event::FocusIn);
+        }
+        "FocusOut" => {
+            if !rest.is_empty() {
+                bail!("FocusOut does not take arguments");
+            }
+            script.events.push(Event::FocusOut);
+        }
         "Screenshot" => {
             let path = rest
                 .first()
@@ -1720,5 +1741,55 @@ Set WindowShadow true
         assert!(parsed.settings.window_shadow);
         assert_eq!(parsed.settings.border_radius, 12);
         assert_eq!(parsed.settings.window_bar, WindowBarStyle::Colorful);
+    }
+
+    #[test]
+    fn parses_resize_focus_and_raw_output() {
+        let s = parse(
+            r#"
+Output out.json
+Output out.raw
+Resize 120 40
+FocusIn
+FocusOut
+"#,
+        )
+        .unwrap();
+        assert_eq!(s.outputs, vec!["out.json", "out.raw"]);
+        assert_eq!(s.events.len(), 3);
+        assert!(matches!(
+            s.events[0],
+            Event::Resize {
+                cols: 120,
+                rows: 40
+            }
+        ));
+        assert!(matches!(s.events[1], Event::FocusIn));
+        assert!(matches!(s.events[2], Event::FocusOut));
+
+        // Round-trip through the tape writer.
+        let written =
+            crate::script::write_tape_script(&s.events, Path::new("out.json"), None, 80, 24, None);
+        let reparsed = parse(&written).unwrap();
+        assert_eq!(reparsed.events.len(), 3);
+        assert!(matches!(
+            reparsed.events[0],
+            Event::Resize {
+                cols: 120,
+                rows: 40
+            }
+        ));
+        assert!(matches!(reparsed.events[1], Event::FocusIn));
+        assert!(matches!(reparsed.events[2], Event::FocusOut));
+    }
+
+    #[test]
+    fn rejects_invalid_resize_and_focus_args() {
+        assert!(parse("Resize 80").is_err());
+        assert!(parse("Resize 80 24 10").is_err());
+        assert!(parse("Resize 0 24").is_err());
+        assert!(parse("Resize 80 0").is_err());
+        assert!(parse("FocusIn extra").is_err());
+        assert!(parse("FocusOut extra").is_err());
     }
 }

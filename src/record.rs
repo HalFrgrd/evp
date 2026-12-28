@@ -952,7 +952,7 @@ pub fn record(
     let (pty, mut child) = Pty::spawn(shell.as_deref(), &[], pty_size, false)
         .context("spawning PTY for record session")?;
 
-    let (mut terminal, mut state_tracker) = init_terminal(
+    let (mut terminal, mut state_tracker, _shared_size) = init_terminal(
         cols,
         rows,
         cfg.cell_width_px,

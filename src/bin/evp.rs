@@ -115,6 +115,10 @@ struct Cli {
     /// Mimic VHS behavior (only allow a single word for the shell, use VHS default shell options and prompt colors).
     #[arg(long = "mimic-vhs")]
     mimic_vhs: bool,
+    /// Exit non-zero if any `Wait` directive times out or the shell terminates
+    /// due to a signal (e.g. SIGSEGV). Outputs are still written beforehand.
+    #[arg(long)]
+    strict: bool,
     /// Explicit log level override.
     #[arg(long, value_enum, global = true)]
     log_level: Option<LogLevel>,
@@ -288,11 +292,14 @@ fn run_script(cli: &Cli, script: &evp::Script, evp_start: Instant) -> Result<()>
     }
 
     let mut stats_paths = Vec::new();
+    let mut raw_paths = Vec::new();
     let mut render_paths = Vec::new();
     for path in output_paths {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext.eq_ignore_ascii_case("stats") {
             stats_paths.push(path);
+        } else if ext.eq_ignore_ascii_case("raw") {
+            raw_paths.push(path);
         } else {
             render_paths.push(path);
         }
@@ -307,8 +314,8 @@ fn run_script(cli: &Cli, script: &evp::Script, evp_start: Instant) -> Result<()>
         info!(path = %path.display(), "streaming render while recording");
     }
 
-    let stats =
-        evp::run_and_render(&script, renderers).context("running script + streaming renders")?;
+    let stats = evp::run_and_render_with_raw_outputs(&script, renderers, raw_paths)
+        .context("running script + streaming renders")?;
     info!(frames = stats.captured_frames, "frames captured");
 
     if !stats_paths.is_empty() {
@@ -319,6 +326,8 @@ fn run_script(cli: &Cli, script: &evp::Script, evp_start: Instant) -> Result<()>
             raw_frame_consumer_count: stats.raw_frame_consumer_count,
             max_raw_frame_consumer_queue_len: stats.max_raw_frame_consumer_queue_len,
             raw_frame_consumer_dropped_frames: stats.raw_frame_consumer_dropped_frames,
+            wait_timeouts: stats.wait_timeouts,
+            child_exit_status: stats.child_exit_status,
             wall_ms: evp_start.elapsed().as_millis(),
             total_events: script.events.len(),
             cpu_affinity: cpu_set,
@@ -327,7 +336,7 @@ fn run_script(cli: &Cli, script: &evp::Script, evp_start: Instant) -> Result<()>
         let json_str =
             serde_json::to_string_pretty(&stats_out).context("serializing run stats to JSON")?;
         for path in &stats_paths {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).ok();
             }
             std::fs::write(path, &json_str)
@@ -349,6 +358,18 @@ fn run_script(cli: &Cli, script: &evp::Script, evp_start: Instant) -> Result<()>
         );
     }
 
+    if cli.strict {
+        if let Some(evp::ChildExitStatus::Signaled { signal }) = stats.child_exit_status {
+            bail!("strict mode: shell terminated by signal {signal}");
+        }
+        if stats.wait_timeouts > 0 {
+            bail!(
+                "strict mode: {} Wait directive(s) timed out",
+                stats.wait_timeouts
+            );
+        }
+    }
+
     info!(elapsed_ms = evp_start.elapsed().as_millis(), "evp finished");
     Ok(())
 }
@@ -360,15 +381,15 @@ fn backend_for_output(
     no_system_fonts: bool,
 ) -> Result<evp::renderer::RendererBackend> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext.eq_ignore_ascii_case("stats") {
+    if ext.eq_ignore_ascii_case("stats") || ext.eq_ignore_ascii_case("raw") {
         bail!(
-            "rendering `.stats` files from intermediate JSON recordings is not supported; `.stats` can only be generated when running a `.tape` script."
+            "rendering `.{ext}` files from intermediate JSON recordings is not supported; `.{ext}` can only be generated when running a `.tape` script."
         );
     }
     evp::renderer::RendererBackend::for_path(path, render_opts, embed_fonts, no_system_fonts)
         .map_err(|_| {
             anyhow::anyhow!(
-                "only .gif, .svg, .json, and .stats outputs are supported (got `{}`)",
+                "only .gif, .svg, .svgz, .json, .stats, and .raw outputs are supported (got `{}`)",
                 path.display()
             )
         })
@@ -534,6 +555,8 @@ struct StatsOutput {
     raw_frame_consumer_count: usize,
     max_raw_frame_consumer_queue_len: usize,
     raw_frame_consumer_dropped_frames: u64,
+    wait_timeouts: u64,
+    child_exit_status: Option<evp::ChildExitStatus>,
     wall_ms: u128,
     total_events: usize,
     cpu_affinity: String,
@@ -665,8 +688,12 @@ mod tests {
             frame_style: FrameStyle::default(),
             render_settings: None,
             images: Vec::new(),
+            child_exit_status: None,
+            wait_timeouts: 0,
             frames: vec![Frame::Key {
                 t_ms: 0,
+                cols: None,
+                rows: None,
                 cursor: None,
                 default_fg: [255, 255, 255],
                 default_bg: [0, 0, 0],
@@ -725,5 +752,43 @@ mod tests {
 
         let _ = std::fs::remove_file(json_path);
         let _ = std::fs::remove_file(output_path);
+    }
+
+    #[test]
+    fn parses_strict_flag_and_rejects_raw_from_json() {
+        let cli = Cli::try_parse_from([
+            "evp",
+            "demo.tape",
+            "--strict",
+            "--output",
+            "out.json",
+            "--output",
+            "out.raw",
+        ])
+        .unwrap();
+        assert!(cli.strict);
+        assert_eq!(
+            cli.output,
+            vec![PathBuf::from("out.json"), PathBuf::from("out.raw")]
+        );
+
+        let rec = dummy_recording();
+        let json_bytes = serde_json::to_vec(&rec).unwrap();
+        let temp_dir = std::env::temp_dir();
+        let json_path = temp_dir.join("test_rec_raw_reject.json");
+        std::fs::write(&json_path, json_bytes).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "evp",
+            json_path.to_str().unwrap(),
+            "--output",
+            temp_dir.join("out.raw").to_str().unwrap(),
+        ])
+        .unwrap();
+        let result = run_cli(cli);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains(".raw"));
+
+        let _ = std::fs::remove_file(json_path);
     }
 }

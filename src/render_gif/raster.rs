@@ -363,6 +363,12 @@ pub(super) fn rasterize_raw_frame_idx(
 
     let rows = curr.rows as usize;
     let cols = curr.cols as usize;
+    let max_render_cols =
+        ((cfg.frame_x + cfg.frame_w).saturating_sub(cfg.content_x) / cell_w) as usize;
+    let max_render_rows =
+        ((cfg.frame_y + cfg.frame_h).saturating_sub(cfg.content_y) / cell_h) as usize;
+    let render_cols = cols.min(max_render_cols);
+    let render_rows = rows.min(max_render_rows);
     let num_cells = rows * cols;
     dirty.clear();
     dirty.resize(num_cells, false);
@@ -383,17 +389,35 @@ pub(super) fn rasterize_raw_frame_idx(
                     }
                 }
             } else {
-                for row in 0..rows {
-                    for col in 0..cols {
-                        let idx = row * cols + col;
-                        let prev_idx = row * prev.cols as usize + col;
-                        if idx < curr_len
-                            && (prev_idx >= prev_len || curr.cells[idx] != prev.cells[prev_idx])
-                        {
-                            dirty[idx] = true;
-                        }
-                    }
-                }
+                // Grid dimensions changed (mid-session `Resize`): clear the
+                // content interior to the terminal background so any shrunk
+                // columns/rows don't leave ghost cells behind, then repaint all
+                // visible cells.
+                let clear_w = (cfg.frame_x + cfg.frame_w)
+                    .saturating_sub(cfg.frame_style.padding_px)
+                    .saturating_sub(cfg.content_x);
+                let clear_h = (cfg.frame_y + cfg.frame_h)
+                    .saturating_sub(cfg.frame_style.padding_px)
+                    .saturating_sub(cfg.content_y);
+                fill_rect_idx(
+                    buf,
+                    cfg.canvas_w,
+                    cfg.content_x,
+                    cfg.content_y,
+                    clear_w,
+                    clear_h,
+                    default_bg_idx,
+                );
+                PixelRect::union_into(
+                    &mut dirty_rect,
+                    cfg.content_x,
+                    cfg.content_y,
+                    clear_w,
+                    clear_h,
+                    cfg.canvas_w,
+                    cfg.canvas_h,
+                );
+                dirty[..num_cells.min(curr_len)].fill(true);
             }
 
             if curr.cursor != prev.cursor {
@@ -589,10 +613,10 @@ pub(super) fn rasterize_raw_frame_idx(
     let mut cell_max_row = 0usize;
 
     if has_below_bg {
-        for row in 0..rows {
+        for row in 0..render_rows {
             let row_off = row * cols;
             let y = cfg.content_y + row as u32 * cell_h;
-            for col in 0..cols {
+            for col in 0..render_cols {
                 let idx = row_off + col;
                 if idx >= curr.cells.len() || !dirty[idx] {
                     continue;
@@ -613,10 +637,10 @@ pub(super) fn rasterize_raw_frame_idx(
         );
     }
 
-    for row in 0..rows {
+    for row in 0..render_rows {
         let row_off = row * cols;
         let y = cfg.content_y + row as u32 * cell_h;
-        for col in 0..cols {
+        for col in 0..render_cols {
             let idx = row_off + col;
             if idx >= curr.cells.len() || !dirty[idx] {
                 continue;
@@ -672,8 +696,8 @@ pub(super) fn rasterize_raw_frame_idx(
     }
 
     // Pass 2: draw foreground glyphs and text decorations over painted backgrounds.
-    let content_x_end = cfg.content_x + cols as u32 * cell_w;
-    let content_y_end = cfg.content_y + rows as u32 * cell_h;
+    let content_x_end = (cfg.content_x + render_cols as u32 * cell_w).min(cfg.canvas_w);
+    let content_y_end = (cfg.content_y + render_rows as u32 * cell_h).min(cfg.canvas_h);
     let letter_spacing_half = (cfg.letter_spacing / 2.0).floor();
 
     if cell_min_col <= cell_max_col {
