@@ -29,9 +29,10 @@ fn main() -> std::io::Result<()> {
         "kitty-test" => run_kitty_test_mode(),
         "stress-test-program" | "stress_test_program" => run_stress_test_program(),
         "grid" => run_grid_mode(),
+        "resize" => run_resize_mode(),
         _ => {
             eprintln!(
-                "Usage: {} [key|mouse|mouse-pixels|kitty-demo|kitty-test|stress-test-program|grid]",
+                "Usage: {} [key|mouse|mouse-pixels|kitty-demo|kitty-test|stress-test-program|grid|resize]",
                 args[0]
             );
             std::process::exit(1);
@@ -432,6 +433,335 @@ fn run_grid_mode() -> std::io::Result<()> {
     }
 
     execute!(out, cursor::Show)?;
+    terminal::disable_raw_mode()?;
+    Ok(())
+}
+
+/// Interactive/scriptable responsive TUI showcasing mid-session `Resize`
+/// (`SIGWINCH`) events. Draws a full-viewport rounded box with a live size
+/// readout, width ruler, and adaptive 2-column / 1-column layout.
+fn run_resize_mode() -> std::io::Result<()> {
+    use crossterm::{
+        QueueableCommand,
+        style::{self, Attribute, Color},
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen},
+    };
+
+    const TEXT_LAVENDER: Color = Color::Rgb {
+        r: 180,
+        g: 190,
+        b: 254,
+    };
+    const TEXT_SUBTEXT: Color = Color::Rgb {
+        r: 166,
+        g: 173,
+        b: 200,
+    };
+    const TEXT_BRIGHT: Color = Color::Rgb {
+        r: 205,
+        g: 214,
+        b: 244,
+    };
+    const ACCENT_GREEN: Color = Color::Rgb {
+        r: 166,
+        g: 227,
+        b: 161,
+    };
+    const ACCENT_PEACH: Color = Color::Rgb {
+        r: 250,
+        g: 179,
+        b: 135,
+    };
+    const ACCENT_SKY: Color = Color::Rgb {
+        r: 137,
+        g: 220,
+        b: 235,
+    };
+    const ACCENT_MAUVE: Color = Color::Rgb {
+        r: 203,
+        g: 166,
+        b: 247,
+    };
+    const SURFACE_DIM: Color = Color::Rgb {
+        r: 88,
+        g: 91,
+        b: 112,
+    };
+
+    fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
+        if max_width == 0 {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for word in text.split_whitespace() {
+            if cur.is_empty() {
+                if word.len() > max_width {
+                    cur.push_str(&word[..max_width]);
+                } else {
+                    cur.push_str(word);
+                }
+            } else if cur.len() + 1 + word.len() <= max_width {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                if word.len() > max_width {
+                    cur.push_str(&word[..max_width]);
+                } else {
+                    cur.push_str(word);
+                }
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        lines
+    }
+
+    fn draw_resize_ui(
+        out: &mut std::io::Stdout,
+        cols: u16,
+        rows: u16,
+        resizes: usize,
+    ) -> std::io::Result<()> {
+        let w = cols as usize;
+        let h = rows as usize;
+        out.queue(terminal::Clear(ClearType::All))?;
+        if w < 10 || h < 5 {
+            out.queue(cursor::MoveTo(0, 0))?;
+            out.queue(style::Print(format!("{cols}x{rows}")))?;
+            out.flush()?;
+            return Ok(());
+        }
+
+        let inner_w = w - 2;
+        let (mode_label, mode_color) = if w >= 64 && h >= 15 {
+            ("WIDE", ACCENT_GREEN)
+        } else if w >= 48 {
+            ("MEDIUM", ACCENT_PEACH)
+        } else {
+            ("COMPACT", ACCENT_MAUVE)
+        };
+
+        // Top border with embedded title
+        let title = format!(" evp Resize Demo · {cols}×{rows} ");
+        let title_len = title.chars().count();
+        let top_dash = inner_w.saturating_sub(title_len + 1);
+        out.queue(cursor::MoveTo(0, 0))?;
+        out.queue(style::SetForegroundColor(TEXT_LAVENDER))?;
+        out.queue(style::Print("╭─"))?;
+        out.queue(style::SetAttribute(Attribute::Bold))?;
+        out.queue(style::SetForegroundColor(TEXT_BRIGHT))?;
+        out.queue(style::Print(&title))?;
+        out.queue(style::SetAttribute(Attribute::Reset))?;
+        out.queue(style::SetForegroundColor(TEXT_LAVENDER))?;
+        out.queue(style::Print("─".repeat(top_dash)))?;
+        out.queue(style::Print("╮"))?;
+
+        // Side borders for every interior row
+        for r in 1..h - 1 {
+            out.queue(cursor::MoveTo(0, r as u16))?;
+            out.queue(style::SetForegroundColor(TEXT_LAVENDER))?;
+            out.queue(style::Print("│"))?;
+            out.queue(cursor::MoveTo((w - 1) as u16, r as u16))?;
+            out.queue(style::Print("│"))?;
+        }
+
+        // Bottom border with hint
+        let footer = if inner_w >= 26 {
+            format!(" {cols} cols × {rows} rows · q quit ")
+        } else {
+            format!(" {cols}×{rows} ")
+        };
+        let footer_len = footer.chars().count();
+        let bot_dash = inner_w.saturating_sub(footer_len + 1);
+        out.queue(cursor::MoveTo(0, (h - 1) as u16))?;
+        out.queue(style::SetForegroundColor(TEXT_LAVENDER))?;
+        out.queue(style::Print("╰"))?;
+        out.queue(style::Print("─".repeat(bot_dash)))?;
+        out.queue(style::SetForegroundColor(TEXT_SUBTEXT))?;
+        out.queue(style::Print(&footer))?;
+        out.queue(style::SetForegroundColor(TEXT_LAVENDER))?;
+        out.queue(style::Print("─╯"))?;
+
+        // Row 1: live stats bar
+        if h >= 6 {
+            out.queue(cursor::MoveTo(2, 1))?;
+            out.queue(style::SetAttribute(Attribute::Bold))?;
+            out.queue(style::SetForegroundColor(ACCENT_SKY))?;
+            out.queue(style::Print(format!("{cols}×{rows}")))?;
+            out.queue(style::SetAttribute(Attribute::Reset))?;
+            out.queue(style::SetForegroundColor(SURFACE_DIM))?;
+            out.queue(style::Print("  │  "))?;
+            out.queue(style::SetForegroundColor(TEXT_SUBTEXT))?;
+            out.queue(style::Print("Layout: "))?;
+            out.queue(style::SetAttribute(Attribute::Bold))?;
+            out.queue(style::SetForegroundColor(mode_color))?;
+            out.queue(style::Print(mode_label))?;
+            out.queue(style::SetAttribute(Attribute::Reset))?;
+            if inner_w >= 44 {
+                out.queue(style::SetForegroundColor(SURFACE_DIM))?;
+                out.queue(style::Print("  │  "))?;
+                out.queue(style::SetForegroundColor(TEXT_SUBTEXT))?;
+                out.queue(style::Print("SIGWINCH: "))?;
+                out.queue(style::SetAttribute(Attribute::Bold))?;
+                out.queue(style::SetForegroundColor(ACCENT_PEACH))?;
+                out.queue(style::Print(format!("#{resizes}")))?;
+                out.queue(style::SetAttribute(Attribute::Reset))?;
+            }
+        }
+
+        // Row 2: horizontal divider
+        if h >= 7 {
+            out.queue(cursor::MoveTo(0, 2))?;
+            out.queue(style::SetForegroundColor(SURFACE_DIM))?;
+            out.queue(style::Print("├"))?;
+            out.queue(style::Print("─".repeat(inner_w)))?;
+            out.queue(style::Print("┤"))?;
+        }
+
+        // Row 3: live width ruler bar
+        if h >= 8 && inner_w >= 12 {
+            let content_w = inner_w - 2;
+            let mut ruler = String::with_capacity(content_w);
+            for c in 0..content_w {
+                let col_num = c + 1;
+                if col_num % 10 == 0 {
+                    ruler.push('┼');
+                } else if col_num % 5 == 0 {
+                    ruler.push('┬');
+                } else {
+                    ruler.push('─');
+                }
+            }
+            out.queue(cursor::MoveTo(2, 3))?;
+            out.queue(style::SetForegroundColor(ACCENT_SKY))?;
+            out.queue(style::Print(&ruler))?;
+        }
+
+        // Body content starting at row 5
+        let body_top = 5usize;
+        let body_bottom = h.saturating_sub(2);
+        if body_top < body_bottom && inner_w >= 16 {
+            let content_w = inner_w - 2;
+            let blurb = "Resize <cols> <rows> updates both the PTY winsize (SIGWINCH) and the libghostty-vt grid mid-recording, letting TUIs reflow cleanly.";
+
+            if w >= 64 && h >= 15 {
+                // Wide two-column layout
+                let left_w = (content_w * 58) / 100;
+                let gap = 3;
+                let right_x = 2 + left_w + gap;
+                let right_w = content_w.saturating_sub(left_w + gap);
+
+                out.queue(cursor::MoveTo(2, body_top as u16))?;
+                out.queue(style::SetAttribute(Attribute::Bold))?;
+                out.queue(style::SetForegroundColor(ACCENT_GREEN))?;
+                out.queue(style::Print("Responsive Reflow"))?;
+                out.queue(style::SetAttribute(Attribute::Reset))?;
+
+                let wrapped = wrap_words(blurb, left_w);
+                for (i, line) in wrapped.iter().enumerate() {
+                    let y = body_top + 2 + i;
+                    if y >= body_bottom {
+                        break;
+                    }
+                    out.queue(cursor::MoveTo(2, y as u16))?;
+                    out.queue(style::SetForegroundColor(TEXT_BRIGHT))?;
+                    out.queue(style::Print(line))?;
+                }
+
+                // Vertical separator between columns
+                for y in body_top..body_bottom {
+                    out.queue(cursor::MoveTo((2 + left_w + 1) as u16, y as u16))?;
+                    out.queue(style::SetForegroundColor(SURFACE_DIM))?;
+                    out.queue(style::Print("│"))?;
+                }
+
+                // Right column: live metrics
+                if right_w >= 16 {
+                    out.queue(cursor::MoveTo(right_x as u16, body_top as u16))?;
+                    out.queue(style::SetAttribute(Attribute::Bold))?;
+                    out.queue(style::SetForegroundColor(ACCENT_MAUVE))?;
+                    out.queue(style::Print("Viewport Metrics"))?;
+                    out.queue(style::SetAttribute(Attribute::Reset))?;
+
+                    let metrics = [
+                        ("Columns", format!("{cols}")),
+                        ("Rows", format!("{rows}")),
+                        ("Cells", format!("{}", u32::from(cols) * u32::from(rows))),
+                        ("Resizes", format!("{resizes}")),
+                    ];
+                    for (i, (label, val)) in metrics.iter().enumerate() {
+                        let y = body_top + 2 + i;
+                        if y >= body_bottom {
+                            break;
+                        }
+                        out.queue(cursor::MoveTo(right_x as u16, y as u16))?;
+                        out.queue(style::SetForegroundColor(TEXT_SUBTEXT))?;
+                        out.queue(style::Print(format!("{label:<9}")))?;
+                        out.queue(style::SetAttribute(Attribute::Bold))?;
+                        out.queue(style::SetForegroundColor(ACCENT_SKY))?;
+                        out.queue(style::Print(val))?;
+                        out.queue(style::SetAttribute(Attribute::Reset))?;
+                    }
+                }
+            } else {
+                // Single-column stacked layout for medium / compact viewports
+                out.queue(cursor::MoveTo(2, body_top as u16))?;
+                out.queue(style::SetAttribute(Attribute::Bold))?;
+                out.queue(style::SetForegroundColor(mode_color))?;
+                out.queue(style::Print(format!("Single-Column ({mode_label})")))?;
+                out.queue(style::SetAttribute(Attribute::Reset))?;
+
+                let wrapped = wrap_words(blurb, content_w);
+                for (i, line) in wrapped.iter().enumerate() {
+                    let y = body_top + 2 + i;
+                    if y >= body_bottom {
+                        break;
+                    }
+                    out.queue(cursor::MoveTo(2, y as u16))?;
+                    out.queue(style::SetForegroundColor(TEXT_BRIGHT))?;
+                    out.queue(style::Print(line))?;
+                }
+            }
+        }
+
+        out.queue(style::ResetColor)?;
+        out.flush()?;
+        Ok(())
+    }
+
+    let mut out = stdout();
+    terminal::enable_raw_mode()?;
+    execute!(out, EnterAlternateScreen, cursor::Hide)?;
+
+    let (mut cols, mut rows) = terminal::size()?;
+    let mut resizes = 0usize;
+    draw_resize_ui(&mut out, cols, rows, resizes)?;
+
+    loop {
+        match event::read()? {
+            Event::Resize(new_cols, new_rows) => {
+                if new_cols != cols || new_rows != rows {
+                    cols = new_cols;
+                    rows = new_rows;
+                    resizes += 1;
+                    draw_resize_ui(&mut out, cols, rows, resizes)?;
+                }
+            }
+            Event::Key(key)
+                if key.code == KeyCode::Char('q')
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    execute!(out, LeaveAlternateScreen, cursor::Show)?;
     terminal::disable_raw_mode()?;
     Ok(())
 }

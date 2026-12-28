@@ -199,6 +199,7 @@ jobs:
           - my_program_demo
           - padding
           - progress
+          - resize
           - shell-tour
           - test
           - window_title

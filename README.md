@@ -44,7 +44,7 @@ evp extends [VHS](https://github.com/charmbracelet/vhs) in these ways:
     - A collection of useful fonts are embedded into evp
 - Mouse support: you can script mouse clicks, dragging, movement <img src="https://github.com/HalFrgrd/evp/releases/download/assets/mouse_small.gif" alt="mouse_small" width="500" />
 - Set the terminal size by number of rows / cols or by number of pixels.
-- Coming soon: resize support
+- Mid-session terminal resize support (`Resize <cols> <rows>`, sending `SIGWINCH` and mode 2048 reports).
 - Coming soon: snapshot process metrics to help debug interactive use
 - Coming soon: key event name overlay
 ## Install and Usage

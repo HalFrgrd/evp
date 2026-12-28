@@ -103,3 +103,12 @@ Shows how embedded monospace and Nerd Fonts are loaded and rendered.
 * **Tape**: [`examples/embedded-font-demo.tape`](../examples/embedded-font-demo.tape)
 * **Demo**:
   ![Embedded Fonts Demo](https://github.com/HalFrgrd/evp/releases/download/assets/embedded-font-demo.gif)
+
+---
+
+## 10. Dynamic Terminal Resize
+Demonstrates mid-session `Resize <cols> <rows>` directives sending `SIGWINCH` and updating the terminal grid live as a responsive TUI switches between wide two-column, medium, and compact layouts.
+
+* **Tape**: [`examples/resize.tape`](../examples/resize.tape)
+* **Demo**:
+  ![Dynamic Terminal Resize Demo](https://github.com/HalFrgrd/evp/releases/download/assets/resize.gif)
