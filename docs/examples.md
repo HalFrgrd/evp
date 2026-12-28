@@ -30,7 +30,7 @@ Shows how to configure macOS-like window decoration controls, set a custom stati
   ![Dynamic Window Title Bar Demo](https://github.com/HalFrgrd/evp/releases/download/assets/window_title.gif)
 
 ### Static Custom Title & Font Configuration
-```elixir
+```tape
 # Enable window bar styling
 Set WindowBar Rings
 
@@ -43,7 +43,7 @@ Set WindowBarFontSize 15
 ```
 
 ### Dynamic Title Updates via PTY
-```elixir
+```tape
 # Set a dynamic terminal title via ANSI OSC sequence
 Type "printf '\033]2;My Dynamic Terminal Title\007'"
 Enter

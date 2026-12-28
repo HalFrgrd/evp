@@ -139,7 +139,7 @@ This yields exceptionally small GIF file sizes.
 evp supports a superset of VHS `.tape` script language. Below is a complete template of all supported commands, settings, and events in the evp `.tape` script language:
 
 <!-- START_REF_SCRIPT -->
-```elixir
+```tape
 # --- Output & Dependencies ---
 Output demo.gif                     # Target output file (supports .gif, .svg, .svgz, .json, .stats)
 Output demo.json                    # Multiple outputs are supported. You can use the `--output demo.svg` flag also.
