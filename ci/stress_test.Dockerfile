@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM ghcr.io/charmbracelet/vhs:v0.12.0
+FROM ghcr.io/charmbracelet/vhs:v2.0.1
 
 # Copy the compiled static binaries from the build context
 COPY --from=evp-binary /evp /usr/local/bin/evp
